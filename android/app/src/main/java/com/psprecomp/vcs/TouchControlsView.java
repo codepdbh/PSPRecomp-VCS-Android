@@ -2,6 +2,8 @@ package com.psprecomp.vcs;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
@@ -13,6 +15,13 @@ import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * On-screen PSP pad for Vice City Stories.
@@ -181,6 +190,86 @@ final class TouchControlsView extends View {
             editReset = new RectF(), editDone = new RectF();
 
     private final Listener listener;
+
+    // --- Button theme ----------------------------------------------------------------------
+    // Per-game artwork in assets/buttons (src/vcs or src/lcs), one PNG per action
+    // and a "_pressed" twin. The buttons show the action they do *now*: on foot,
+    // driving, or aiming. Anything without artwork is drawn as before.
+    private static final int CONTEXT_FOOT = 0, CONTEXT_VEHICLE = 1;
+    private int actionContext = CONTEXT_FOOT;
+    private final Map<String, Bitmap> themeCache = new HashMap<>();
+    private final Set<String> themeMissing = new HashSet<>();
+    private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final RectF bitmapRect = new RectF();
+
+    /** Driving or on foot, from the game (MainActivity polls the native side). */
+    void setInVehicle(boolean inVehicle) {
+        int next = inVehicle ? CONTEXT_VEHICLE : CONTEXT_FOOT;
+        if (next == actionContext) return;
+        actionContext = next;
+        invalidate();
+    }
+
+    /** The artwork for what this control does in the current context, or null. */
+    private String themeName(Control c) {
+        boolean vehicle = actionContext == CONTEXT_VEHICLE;
+        boolean aiming = !vehicle && shoulderR.pressed;
+        if (c == cross) return vehicle ? "veh_accelerate" : "act_sprint";
+        if (c == square) return vehicle ? "veh_brake" : "act_jump";
+        if (c == circle) return vehicle ? "veh_driveby" : aiming ? "aim_fire" : "act_attack";
+        if (c == triangle) return vehicle ? "veh_exit" : "act_enter_vehicle";
+        if (c == shoulderL) return vehicle ? "veh_horn" : "act_look_behind";
+        if (c == shoulderR) return vehicle ? "veh_handbrake" : "act_aim";
+        if (c == dpadUp) return vehicle ? "veh_mission" : "act_talk";
+        if (c == dpadDown) return vehicle ? null : "act_crouch";
+        if (c == dpadLeft) return vehicle ? "veh_radio_prev" : "act_weapon_prev";
+        if (c == dpadRight) return vehicle ? "veh_radio_next" : "act_weapon_next";
+        if (c == select) return "sys_map";
+        if (c == start) return "sys_pause";
+        if (c == settings) return "sys_settings";
+        if (c == saveState) return "sys_savestate";
+        return null;
+    }
+
+    /**
+     * The named artwork decoded no larger than needed for `sizePx` (the 384 px
+     * sources at full size would be ~40 MB of bitmaps for the whole set).
+     */
+    private Bitmap themeBitmap(String name, float sizePx) {
+        if (name == null || themeMissing.contains(name)) return null;
+        Bitmap cached = themeCache.get(name);
+        if (cached != null && cached.getWidth() >= sizePx * 0.9f) return cached;
+        String path = "buttons/" + name + ".png";
+        try (InputStream probe = getContext().getAssets().open(path)) {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeStream(probe, null, bounds);
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= sizePx) sample *= 2;
+            BitmapFactory.Options decode = new BitmapFactory.Options();
+            decode.inSampleSize = sample;
+            try (InputStream in = getContext().getAssets().open(path)) {
+                Bitmap bitmap = BitmapFactory.decodeStream(in, null, decode);
+                if (bitmap == null) { themeMissing.add(name); return null; }
+                if (cached != null) cached.recycle();
+                themeCache.put(name, bitmap);
+                return bitmap;
+            }
+        } catch (IOException e) {
+            themeMissing.add(name);
+            return null;
+        }
+    }
+
+    /** Draws the artwork square and centred on (cx, cy); false if there is none. */
+    private boolean drawTheme(Canvas canvas, String name, float cx, float cy, float size) {
+        Bitmap bitmap = themeBitmap(name, size);
+        if (bitmap == null) return false;
+        bitmapRect.set(cx - size / 2f, cy - size / 2f, cx + size / 2f, cy + size / 2f);
+        canvas.drawBitmap(bitmap, null, bitmapRect, bitmapPaint);
+        return true;
+    }
+
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -744,7 +833,14 @@ final class TouchControlsView extends View {
     }
 
     private void drawStick(Canvas canvas) {
-        drawStick(canvas, stickBase, stickKnob, stickRadius, knobRadius, stickPointer != -1);
+        boolean themedStick = drawTheme(canvas, "stick_base", stickBase.x, stickBase.y, stickRadius * 2f);
+        if (themedStick)
+            drawTheme(canvas, "stick_knob", stickKnob.x, stickKnob.y, knobRadius * 2f);
+        else
+            drawStick(canvas, stickBase, stickKnob, stickRadius, knobRadius, stickPointer != -1);
+        if (drawTheme(canvas, "camera_base", camBase.x, camBase.y, camRadius * 2f) &&
+            drawTheme(canvas, "camera_knob", camKnob.x, camKnob.y, camKnobRadius * 2f))
+            return;   // the knob artwork carries its own mark
         drawStick(canvas, camBase, camKnob, camRadius, camKnobRadius, camPointer != -1);
         // Eye mark on the right stick's knob, so the two sticks read apart.
         stroke.setColor(0x99000000);
@@ -777,6 +873,15 @@ final class TouchControlsView extends View {
     private void drawControl(Canvas canvas, Control c) {
         RectF r = c.bounds;
         if (r.isEmpty()) return;
+        String theme = themeName(c);
+        if (theme != null) {
+            // Round artwork: as big as the control's short side allows, a little
+            // more for the wide shoulder/pill hit areas so the icon reads.
+            float size = Math.min(r.width(), r.height()) * (c.shape == SHAPE_CIRCLE ? 1.0f : 1.25f);
+            if (drawTheme(canvas, c.pressed ? theme + "_pressed" : theme, r.centerX(), r.centerY(), size) ||
+                (c.pressed && drawTheme(canvas, theme, r.centerX(), r.centerY(), size)))
+                return;
+        }
         float ring = Math.max(3f, Math.min(r.width(), r.height()) * 0.065f);
         boolean face = c.glyph >= GLYPH_CROSS && c.glyph <= GLYPH_TRIANGLE;
 

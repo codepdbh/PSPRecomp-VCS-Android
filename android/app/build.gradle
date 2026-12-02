@@ -10,8 +10,8 @@ android {
         applicationId "com.psprecomp.vcs"
         minSdk 26  // AAudio (audio_output_android.cpp) is API 26+
         targetSdk 35
-        versionCode 5
-        versionName "0.4.0-beta"
+        versionCode 6
+        versionName "0.5.0-beta"
 
         // 64-bit by default. The 32-bit APK, for phones whose Android is still
         // 32-bit, is a separate build: gradlew assembleDebug -PvcsAbis=armeabi-v7a
@@ -57,8 +57,8 @@ android {
             // LCS has its own release line, starting over from 0.1. The code
             // stays above the 4 its development builds carried, so it installs
             // over them.
-            versionCode 8
-            versionName "0.2.0-beta"
+            versionCode 9
+            versionName "0.3.0-beta"
             manifestPlaceholders = [appLabel: "LCS Android"]
             buildConfigField "String", "GAME_FOLDER", "\"LCS\""
             externalNativeBuild { cmake { arguments "-DPSPRECOMP_GUEST_TITLE=lcs" } }

@@ -13,7 +13,7 @@
   <img alt="Estado beta" src="https://img.shields.io/badge/estado-beta%200.3.0-orange" />
 </p>
 
-> **Estado actual (beta 0.4.0):** el juego se juega en Android con render por GPU (**Vulkan u OpenGL ES 3**, elegido automáticamente según la GPU: Adreno, Mali, PowerVR, Xclipse/Exynos, MediaTek), en pantalla completa widescreen, con audio completo (incluidas las voces de las cinemáticas), cámara libre y guardado de estado. Ahora también en celulares de gama baja (modo 30 FPS y resolución de PSP) y en Android de 32 bits. Todavía hay detalles pendientes (ver [Problemas conocidos](#problemas-conocidos)).
+> **Estado actual (beta 0.5.0):** el juego se juega en Android con render por GPU (**Vulkan u OpenGL ES 3**, elegido automáticamente según la GPU: Adreno, Mali, PowerVR, Xclipse/Exynos, MediaTek), en pantalla completa widescreen, con audio completo (incluidas las voces de las cinemáticas), cámara libre y guardado de estado. Ahora también en celulares de gama baja (modo 30 FPS y resolución de PSP) y en Android de 32 bits. Todavía hay detalles pendientes (ver [Problemas conocidos](#problemas-conocidos)).
 
 ## El proyecto
 
@@ -38,7 +38,7 @@
 
 - Android 8.0 o superior, procesador ARM y una GPU con **Vulkan u OpenGL ES 3.0** (prácticamente todos los celulares desde 2014; probado en un Samsung Galaxy S25 Ultra).
 - Hay dos APK: **`arm64`** para casi todos los celulares, y **`armv7` (32 bits)** solo para los que tienen Android de 32 bits (si el de 64 bits no se instala, usa este). El de 32 bits rinde menos.
-- Tu propia copia de **GTA: Vice City Stories para PSP (USA, ULUS10160)**, preparada con [setup_vcs.ps1](setup_vcs.ps1). Ese paso extrae los datos y genera el ELF descifrado.
+- Tu propia copia de **GTA: Vice City Stories para PSP (USA ULUS10160 o Europa ULES00502)**, preparada con [setup_vcs.ps1](setup_vcs.ps1). Ese paso extrae los datos y genera el ELF descifrado.
 
 ### 2. Copia los datos del juego a la carpeta `VCS`
 
@@ -102,6 +102,14 @@ La configuración avanzada vive en `VCSNative.ini`, dentro de los archivos priva
 Al usar un mando, un teclado o un ratón, los controles táctiles se ocultan; vuelven al tocar la pantalla.
 
 El radar está arriba a la izquierda, donde no lo tapa el pulgar. Si el botón L te lo tapa, muévelo con ⚙ → **Editar posición de controles**.
+
+### Novedades de la 0.5.0
+
+- **Versión europea con varios idiomas.** Además de las ediciones USA, ahora funcionan las europeas: **VCS ULES00502** y **LCS ULES00151** (inglés, español, francés, alemán e italiano). La app detecta sola qué disco tienes y, si es europeo, muestra un **selector de idioma** antes de jugar; por defecto propone el idioma del teléfono.
+- **Botones contextuales con el estilo de cada juego:** los botones muestran la acción que hacen en ese momento (correr, saltar, golpear, subir al vehículo… y al conducir: acelerar, frenar, freno de mano, claxon, emisoras, misión). Cambian solos al subir o bajar de un vehículo; al apuntar, golpear pasa a disparar. VCS usa un tema neón de Miami y LCS uno metálico de Liberty City.
+- Pantalla de presentación y nuevo icono adaptativo que ocupa todo el espacio en el launcher.
+- **Arreglado el extractor de ISO:** se saltaba en silencio los archivos que aparecían en el segundo sector de un directorio del disco (por ejemplo `SPANISH.GXT` y los videos de VCS). Si preparaste tu copia con una versión anterior, **vuelve a extraerla**.
+- LCS: la tecla W del teclado ahora acelera dentro de un vehículo, igual que en VCS.
 
 ### Novedades de la 0.4.0
 

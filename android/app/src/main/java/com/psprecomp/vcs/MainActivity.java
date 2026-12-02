@@ -38,7 +38,35 @@ import java.util.List;
 import java.util.Locale;
 
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
-    static { System.loadLibrary("vcs_android"); }
+    // The native library is chosen per disc: vcs_android for the American
+    // executable, vcs_android_eu for the European one (multi-language). Both
+    // export the same JNI entry points; only one is ever loaded per process.
+    private static String loadedRegion;
+    private static native void nativeSetSystemLanguage(String language);
+    private static native String nativeBuildRegion();
+    private static native long nativeVehicleReads();
+
+    // Driving or on foot, for the contextual touch buttons: the game reads its
+    // accelerator only while the player drives, so the count moving means a car.
+    private long lastVehicleReads = -1, lastVehicleReadAt;
+    private final Runnable vehiclePoll = new Runnable() {
+        @Override public void run() {
+            if (controls != null && loadedRegion != null && startRequested) {
+                long reads = nativeVehicleReads();
+                long now = SystemClock.uptimeMillis();
+                if (reads != lastVehicleReads) {
+                    if (lastVehicleReads >= 0) lastVehicleReadAt = now;
+                    lastVehicleReads = reads;
+                }
+                controls.setInVehicle(lastVehicleReadAt != 0 && now - lastVehicleReadAt < 500);
+            }
+            handler.postDelayed(this, 150);
+        }
+    };
+
+    // Per-game title art behind the loading status and the language launcher;
+    // hidden once the game draws.
+    private FrameLayout splashView;
     private static native String nativeStatus();
     private static native void nativeSetSurface(Surface surface);
     private static native String nativeActiveRenderer();
@@ -92,6 +120,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 String status = nativeStatus();
                 statusView.setText(status);
                 boolean running = status.startsWith("Juego en marcha.");
+                if (running && splashView != null) splashView.setVisibility(View.GONE);
                 statusView.setVisibility(running && SystemClock.uptimeMillis() - gameStartAt > 6000
                     ? View.GONE : View.VISIBLE);
             }
@@ -99,8 +128,57 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     };
 
+    /** "eu" or "us" from the DISC_ID in PSP_GAME/PARAM.SFO, or null if unreadable. */
+    private static String detectDiscRegion() {
+        File sfo = new File(new File(Environment.getExternalStorageDirectory(), BuildConfig.GAME_FOLDER),
+                            "PSP_GAME/PARAM.SFO");
+        try {
+            byte[] data = Files.readAllBytes(sfo.toPath());
+            if (data.length < 20 || data[1] != 'P' || data[2] != 'S' || data[3] != 'F') return null;
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int keys = b.getInt(8), values = b.getInt(12), count = b.getInt(16);
+            for (int i = 0; i < count; ++i) {
+                int entry = 20 + i * 16;
+                int keyStart = keys + (b.getShort(entry) & 0xFFFF);
+                int keyEnd = keyStart;
+                while (keyEnd < data.length && data[keyEnd] != 0) ++keyEnd;
+                String key = new String(data, keyStart, keyEnd - keyStart, StandardCharsets.US_ASCII);
+                if (!key.equals("DISC_ID")) continue;
+                int length = b.getInt(entry + 4);
+                int valueStart = values + b.getInt(entry + 12);
+                String id = new String(data, valueStart, Math.max(0, length - 1), StandardCharsets.US_ASCII).trim();
+                if (id.startsWith("ULES")) return "eu";
+                if (id.startsWith("ULUS")) return "us";
+                return null;
+            }
+        } catch (IOException | RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    /** Loads the guest core matching the user's disc (or the last one seen). */
+    private void loadNativeLibrary() {
+        if (loadedRegion != null) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("controls", Context.MODE_PRIVATE);
+        String region = detectDiscRegion();
+        if (region != null) prefs.edit().putString("disc_region", region).apply();
+        else region = prefs.getString("disc_region", "us");
+        if (region.equals("eu")) {
+            try {
+                System.loadLibrary("vcs_android_eu");
+                loadedRegion = "eu";
+                return;
+            } catch (UnsatisfiedLinkError ignored) {
+                // An APK built without the European core.
+            }
+        }
+        System.loadLibrary("vcs_android");
+        loadedRegion = "us";
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        loadNativeLibrary();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // Draw under the camera cutout too; the controls steer clear of it themselves.
@@ -171,6 +249,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (editing) statusView.setVisibility(View.GONE);
             }
         });
+        splashView = buildSplash();
+        if (splashView != null)
+            root.addView(splashView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(controls, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -186,6 +268,41 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(statusView, statusParams);
         setContentView(root);
         handler.post(statusPoll);
+        handler.post(vehiclePoll);
+    }
+
+    /** launcher_bg + launcher_logo from assets/ui, or null when the flavor has none. */
+    private FrameLayout buildSplash() {
+        android.graphics.Bitmap background = loadUiBitmap("ui/launcher_bg.png");
+        if (background == null) return null;
+        FrameLayout splash = new FrameLayout(this);
+        android.widget.ImageView bg = new android.widget.ImageView(this);
+        bg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        bg.setImageBitmap(background);
+        splash.addView(bg, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        android.graphics.Bitmap logoBitmap = loadUiBitmap("ui/launcher_logo.png");
+        if (logoBitmap != null) {
+            android.widget.ImageView logo = new android.widget.ImageView(this);
+            logo.setImageBitmap(logoBitmap);
+            logo.setAdjustViewBounds(true);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                Math.round(panelWidth * 0.42f), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+            params.topMargin = Math.round(panelHeight * 0.12f);
+            splash.addView(logo, params);
+        }
+        // Touches fall through to nothing while it shows.
+        splash.setClickable(true);
+        return splash;
+    }
+
+    private android.graphics.Bitmap loadUiBitmap(String path) {
+        try (java.io.InputStream in = getAssets().open(path)) {
+            return android.graphics.BitmapFactory.decodeStream(in);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private void hideSystemBars() {
@@ -246,6 +363,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             statusView.setText("No encuentro el juego en Memoria interna/" + BuildConfig.GAME_FOLDER + "/PSP_GAME.");
             return;
         }
+        // The library loaded at start was a guess when the files could not be
+        // read yet (first launch, before the storage permission): switch to the
+        // core for this disc with one restart.
+        String region = detectDiscRegion();
+        if (region != null && !region.equals(loadedRegion)) {
+            getSharedPreferences("controls", Context.MODE_PRIVATE).edit()
+                .putString("disc_region", region).commit();
+            if (region.equals("eu") && !hasEuropeanCore()) {
+                statusView.setText("Esta APK no incluye soporte para la versión europea del juego.");
+                return;
+            }
+            restartApp();
+            return;
+        }
+        // European discs carry several languages: let the player pick one
+        // before the game reads its configuration.
+        if ("eu".equals(loadedRegion) && !languageChosen) {
+            showLanguageLauncher(gameRoot);
+            return;
+        }
+        nativeSetSystemLanguage(java.util.Locale.getDefault().getLanguage());
         startRequested = true;
         gameStartAt = SystemClock.uptimeMillis();
         applyLowEndDefaultsOnce(); // before the native side reads the INI
@@ -734,6 +872,79 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             .show();
     }
 
+    private boolean languageChosen;
+    private boolean languageLauncherShowing;
+
+    /**
+     * The language launcher shown before a European disc starts: the
+     * languages whose text file (<LANGUAGE>.GXT) is on the disc, the last
+     * choice (or the phone's language) preselected. The choice goes to
+     * [Display] Language in VCSNative.ini, which the native side reads at start.
+     */
+    private void showLanguageLauncher(File gameRoot) {
+        if (languageLauncherShowing) return;
+        final String[][] known = {
+            {"SPANISH", "Spanish", "Español", "es"},
+            {"ENGLISH", "English", "English", "en"},
+            {"FRENCH", "French", "Français", "fr"},
+            {"GERMAN", "German", "Deutsch", "de"},
+            {"ITALIAN", "Italian", "Italiano", "it"}};
+        final List<String[]> available = new ArrayList<>();
+        File usrdir = new File(gameRoot, "PSP_GAME/USRDIR");
+        for (String[] language : known) {
+            String file = language[0] + ".GXT";
+            if (new File(usrdir, "TEXT/" + file).isFile() || new File(usrdir, "RUNDATA/" + file).isFile())
+                available.add(language);
+        }
+        if (available.size() <= 1) {
+            languageChosen = true;
+            maybeStartGame();
+            return;
+        }
+        String configured = readConfigValue("Display", "language");
+        String system = java.util.Locale.getDefault().getLanguage();
+        int selected = -1;
+        for (int i = 0; i < available.size(); ++i)
+            if (configured != null && configured.equalsIgnoreCase(available.get(i)[1])) selected = i;
+        if (selected < 0)
+            for (int i = 0; i < available.size(); ++i)
+                if (available.get(i)[3].equals(system)) selected = i;
+        if (selected < 0) selected = 0;
+        String[] labels = new String[available.size()];
+        for (int i = 0; i < labels.length; ++i) labels[i] = available.get(i)[2];
+        final int[] choice = {selected};
+        languageLauncherShowing = true;
+        statusView.setText("Versión europea detectada. Elige el idioma.");
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Idioma del juego · Language")
+            .setCancelable(false)
+            .setSingleChoiceItems(labels, selected, (dialog, which) -> choice[0] = which)
+            .setPositiveButton("Jugar", (dialog, which) -> {
+                languageLauncherShowing = false;
+                if (!writeConfigKeys("Display", new String[]{"Language"},
+                        new String[]{available.get(choice[0])[1]})) {
+                    statusView.setText("No se pudo guardar el idioma.");
+                    return;
+                }
+                languageChosen = true;
+                maybeStartGame();
+            })
+            .setOnDismissListener(d -> { languageLauncherShowing = false; hideSystemBars(); })
+            .show();
+    }
+
+    private boolean hasEuropeanCore() {
+        if (new File(getApplicationInfo().nativeLibraryDir, "libvcs_android_eu.so").isFile()) return true;
+        // Libraries stay inside the APK (not extracted) on current packaging.
+        try (java.util.zip.ZipFile apk = new java.util.zip.ZipFile(getApplicationInfo().sourceDir)) {
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = apk.entries();
+            while (entries.hasMoreElements())
+                if (entries.nextElement().getName().endsWith("/libvcs_android_eu.so")) return true;
+        } catch (IOException ignored) {
+        }
+        return false;
+    }
+
     private void restartApp() {
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         if (launch == null) return;
@@ -881,6 +1092,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override protected void onDestroy() {
         handler.removeCallbacks(statusPoll);
+        handler.removeCallbacks(vehiclePoll);
         nativeStopGame();
         super.onDestroy();
     }
