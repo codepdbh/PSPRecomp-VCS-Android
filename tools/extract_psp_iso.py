@@ -25,6 +25,11 @@ def directory_records(image, extent: int, length: int):
     absolute = extent * SECTOR_SIZE
     while remaining:
         chunk_size = min(SECTOR_SIZE, remaining)
+        # Seek every sector: the caller reads file contents between yields, so
+        # the image position is not where this directory left it. Reading on
+        # from there silently dropped every entry past a directory's first
+        # sector (VCS ULES00502 lost SPANISH.GXT that way).
+        image.seek(absolute)
         data = image.read(chunk_size)
         if len(data) != chunk_size:
             raise ValueError("Truncated ISO directory")
@@ -164,9 +169,11 @@ def main() -> int:
             print(json.dumps({"title": sfo.get("TITLE", ""), "disc_id": disc_id,
                               "compatible": disc_id.replace("-", "").upper() == "ULUS10160"}))
             return 0
-        # VCS (ULUS10160) and LCS (ULUS10041), which runs on the same host.
-        if disc_id.replace("-", "").upper() not in ("ULUS10160", "ULUS10041"):
-            parser.error(f"Unsupported DISC_ID {disc_id!r}; expected ULUS10160 or ULUS10041")
+        # VCS (ULUS10160 / ULES00502) and LCS (ULUS10041 / ULES00151), which
+        # runs on the same host; the European discs carry five languages.
+        if disc_id.replace("-", "").upper() not in ("ULUS10160", "ULUS10041", "ULES00502", "ULES00151"):
+            parser.error(f"Unsupported DISC_ID {disc_id!r}; expected ULUS10160, ULUS10041, "
+                         "ULES00502 or ULES00151")
         extract_tree(image, game_extent, game_length, destination / "PSP_GAME", image_size)
         try:
             _, umd_extent, umd_length = find_path(
