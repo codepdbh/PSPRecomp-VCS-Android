@@ -607,6 +607,13 @@ void ge_gpu_backend_mark_window_presented() noexcept;
 // and presents them the same way. Returns false when it could not.
 [[nodiscard]] bool ge_gpu_backend_present_software_rgba(
     std::span<const std::byte> rgba, std::uint32_t width, std::uint32_t height) noexcept;
+
+// A custom Vulkan driver (Turnip/Mesa and the like, for Adreno) to load
+// through libadrenotools instead of the system's; an empty library means the
+// system driver. Set before initialize_ge_gpu_backend.
+void ge_gpu_backend_set_custom_driver(const std::string &directory, const std::string &library,
+                                      const std::string &hook_directory);
+[[nodiscard]] bool ge_gpu_backend_custom_drivers_supported() noexcept;
 #endif
 
 [[nodiscard]] GeGpuBackendReport ge_gpu_backend_report();

@@ -45,6 +45,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeSetSystemLanguage(String language);
     private static native String nativeBuildRegion();
     private static native long nativeVehicleReads();
+    private static native void nativeSetGpuDriver(String directory, String library, String hookDirectory);
+    private static native boolean nativeCustomDriversSupported();
 
     // Driving or on foot, for the contextual touch buttons: the game reads its
     // accelerator only while the player drives, so the count moving means a car.
@@ -179,6 +181,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         loadNativeLibrary();
+        sessionLog = new SessionLog(this);
+        gpuDrivers = new GpuDrivers(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // Draw under the camera cutout too; the controls steer clear of it themselves.
@@ -377,12 +381,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             restartApp();
             return;
         }
-        // European discs carry several languages: let the player pick one
-        // before the game reads its configuration.
-        if ("eu".equals(loadedRegion) && !languageChosen) {
-            showLanguageLauncher(gameRoot);
+        // The launcher: language (European discs), GPU driver, reports, play.
+        if (!launcherDone) {
+            showLauncher(gameRoot);
             return;
         }
+        GpuDrivers.Driver driver = gpuDrivers.selected();
+        nativeSetGpuDriver(driver == null ? "" : driver.directory.getAbsolutePath() + "/",
+                           driver == null ? "" : driver.library,
+                           getApplicationInfo().nativeLibraryDir);
         nativeSetSystemLanguage(java.util.Locale.getDefault().getLanguage());
         startRequested = true;
         gameStartAt = SystemClock.uptimeMillis();
@@ -653,7 +660,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         controls.releaseAll();
         String[] items = {"Guardado de estado…", "Resolución interna…", "Velocidad (FPS)…",
                           "Sensibilidad de cámara…", "Editar posición de controles", "Restablecer controles",
-                          "Renderizador (Vulkan / OpenGL ES)…"};
+                          "Renderizador (Vulkan / OpenGL ES)…", "Enviar reporte de errores…"};
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Ajustes")
             .setItems(items, (dialog, which) -> {
@@ -663,7 +670,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 else if (which == 3) showCameraSensitivityDialog();
                 else if (which == 4) controls.setEditMode(true);
                 else if (which == 5) controls.resetLayout();
-                else showRendererDialog();
+                else if (which == 6) showRendererDialog();
+                else showReport(new File(Environment.getExternalStorageDirectory(), BuildConfig.GAME_FOLDER),
+                                false, null);
             })
             .setNegativeButton("Cerrar", null)
             .setOnDismissListener(d -> hideSystemBars())
@@ -872,64 +881,269 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             .show();
     }
 
-    private boolean languageChosen;
-    private boolean languageLauncherShowing;
+    // --- Pre-start launcher -----------------------------------------------------------------
+    // Shown before every start: play, the game language (European discs), the
+    // GPU driver, and sending a problem report. After a crash it first offers
+    // to report it.
+    private boolean launcherDone;
+    private boolean launcherShowing;
+    private boolean crashPromptDone;
+    private SessionLog sessionLog;
+    private GpuDrivers gpuDrivers;
+    private File pendingDriverRoot;
+    private static final int REQUEST_DRIVER_ZIP = 4711;
 
-    /**
-     * The language launcher shown before a European disc starts: the
-     * languages whose text file (<LANGUAGE>.GXT) is on the disc, the last
-     * choice (or the phone's language) preselected. The choice goes to
-     * [Display] Language in VCSNative.ini, which the native side reads at start.
-     */
-    private void showLanguageLauncher(File gameRoot) {
-        if (languageLauncherShowing) return;
-        final String[][] known = {
-            {"SPANISH", "Spanish", "Español", "es"},
-            {"ENGLISH", "English", "English", "en"},
-            {"FRENCH", "French", "Français", "fr"},
-            {"GERMAN", "German", "Deutsch", "de"},
-            {"ITALIAN", "Italian", "Italiano", "it"}};
-        final List<String[]> available = new ArrayList<>();
+    private static final String[][] LANGUAGES = {
+        {"SPANISH", "Spanish", "Español", "es"},
+        {"ENGLISH", "English", "English", "en"},
+        {"FRENCH", "French", "Français", "fr"},
+        {"GERMAN", "German", "Deutsch", "de"},
+        {"ITALIAN", "Italian", "Italiano", "it"}};
+
+    /** The languages whose text file (<LANGUAGE>.GXT) is on the disc. */
+    private List<String[]> availableLanguages(File gameRoot) {
+        List<String[]> available = new ArrayList<>();
         File usrdir = new File(gameRoot, "PSP_GAME/USRDIR");
-        for (String[] language : known) {
+        for (String[] language : LANGUAGES) {
             String file = language[0] + ".GXT";
             if (new File(usrdir, "TEXT/" + file).isFile() || new File(usrdir, "RUNDATA/" + file).isFile())
                 available.add(language);
         }
-        if (available.size() <= 1) {
-            languageChosen = true;
-            maybeStartGame();
+        return available;
+    }
+
+    /** The configured language, or the phone's when it is on the disc, or the first. */
+    private int currentLanguage(List<String[]> available) {
+        String configured = readConfigValue("Display", "language");
+        for (int i = 0; i < available.size(); ++i)
+            if (configured != null && configured.equalsIgnoreCase(available.get(i)[1])) return i;
+        String system = java.util.Locale.getDefault().getLanguage();
+        for (int i = 0; i < available.size(); ++i)
+            if (available.get(i)[3].equals(system)) return i;
+        return 0;
+    }
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+    }
+
+    private String appLabel() {
+        return String.valueOf(getApplicationInfo().loadLabel(getPackageManager()));
+    }
+
+    private void showLauncher(File gameRoot) {
+        if (launcherShowing) return;
+        if (sessionLog != null && sessionLog.previousSessionCrashed() && !crashPromptDone) {
+            showCrashPrompt(gameRoot);
             return;
         }
-        String configured = readConfigValue("Display", "language");
-        String system = java.util.Locale.getDefault().getLanguage();
-        int selected = -1;
-        for (int i = 0; i < available.size(); ++i)
-            if (configured != null && configured.equalsIgnoreCase(available.get(i)[1])) selected = i;
-        if (selected < 0)
-            for (int i = 0; i < available.size(); ++i)
-                if (available.get(i)[3].equals(system)) selected = i;
-        if (selected < 0) selected = 0;
-        String[] labels = new String[available.size()];
-        for (int i = 0; i < labels.length; ++i) labels[i] = available.get(i)[2];
-        final int[] choice = {selected};
-        languageLauncherShowing = true;
-        statusView.setText("Versión europea detectada. Elige el idioma.");
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        launcherShowing = true;
+        final List<String[]> languages = "eu".equals(loadedRegion) ? availableLanguages(gameRoot) : new ArrayList<>();
+        final boolean pickLanguage = languages.size() > 1;
+        if (pickLanguage && readConfigValue("Display", "language") == null) {
+            // First start on a European disc: settle on the phone's language
+            // up front so "Jugar" never starts in an unexpected one.
+            writeConfigKeys("Display", new String[]{"Language"},
+                new String[]{languages.get(currentLanguage(languages))[1]});
+        }
+        List<String> items = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
+        items.add("▶   Jugar");
+        actions.add(() -> { launcherShowing = false; launcherDone = true; maybeStartGame(); });
+        if (pickLanguage) {
+            items.add("Idioma · Language: " + languages.get(currentLanguage(languages))[2]);
+            actions.add(() -> { launcherShowing = false; showLanguagePicker(gameRoot, languages); });
+        }
+        items.add("Driver de GPU: " + gpuDrivers.describe(gpuDrivers.selected()));
+        actions.add(() -> { launcherShowing = false; showDriverManager(gameRoot); });
+        items.add("Enviar reporte de errores");
+        actions.add(() -> { launcherShowing = false; showReport(gameRoot, false, () -> showLauncher(gameRoot)); });
+        statusView.setText(appLabel() + " " + BuildConfig.VERSION_NAME);
+        dialog()
+            .setTitle(appLabel() + " · " + BuildConfig.VERSION_NAME)
+            .setCancelable(false)
+            .setItems(items.toArray(new String[0]), (d, which) -> actions.get(which).run())
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
+    }
+
+    private void showLanguagePicker(File gameRoot, List<String[]> languages) {
+        String[] labels = new String[languages.size()];
+        for (int i = 0; i < labels.length; ++i) labels[i] = languages.get(i)[2];
+        dialog()
             .setTitle("Idioma del juego · Language")
             .setCancelable(false)
-            .setSingleChoiceItems(labels, selected, (dialog, which) -> choice[0] = which)
-            .setPositiveButton("Jugar", (dialog, which) -> {
-                languageLauncherShowing = false;
-                if (!writeConfigKeys("Display", new String[]{"Language"},
-                        new String[]{available.get(choice[0])[1]})) {
+            .setSingleChoiceItems(labels, currentLanguage(languages), (d, which) -> {
+                d.dismiss();
+                if (!writeConfigKeys("Display", new String[]{"Language"}, new String[]{languages.get(which)[1]}))
                     statusView.setText("No se pudo guardar el idioma.");
-                    return;
-                }
-                languageChosen = true;
-                maybeStartGame();
+                showLauncher(gameRoot);
             })
-            .setOnDismissListener(d -> { languageLauncherShowing = false; hideSystemBars(); })
+            .show();
+    }
+
+    private void showCrashPrompt(File gameRoot) {
+        launcherShowing = true;
+        final GpuDrivers.Driver driver = gpuDrivers.selected();
+        AlertDialog.Builder builder = dialog()
+            .setTitle("El juego se cerró inesperadamente")
+            .setMessage("La última sesión terminó con un error. Puedes enviar el reporte a GitHub para que se "
+                + "investigue." + (driver != null
+                    ? "\n\nEstabas usando el driver de GPU «" + driver.name + "»; si el problema empezó con él, "
+                      + "vuelve al driver del sistema." : ""))
+            .setCancelable(false)
+            .setPositiveButton("Enviar reporte", (d, w) -> {
+                launcherShowing = false;
+                crashPromptDone = true;
+                showReport(gameRoot, true, () -> showLauncher(gameRoot));
+            })
+            .setNegativeButton("Ahora no", (d, w) -> {
+                launcherShowing = false;
+                crashPromptDone = true;
+                showLauncher(gameRoot);
+            });
+        if (driver != null)
+            builder.setNeutralButton("Usar driver del sistema", (d, w) -> {
+                gpuDrivers.select(null);
+                launcherShowing = false;
+                crashPromptDone = true;
+                showLauncher(gameRoot);
+            });
+        builder.show();
+    }
+
+    // --- GPU drivers ----------------------------------------------------------------------
+
+    private void showDriverManager(File gameRoot) {
+        Runnable back = () -> showLauncher(gameRoot);
+        if (!nativeCustomDriversSupported()) {
+            dialog().setTitle("Driver de GPU")
+                .setMessage("Los drivers personalizados necesitan la versión de 64 bits de la app.")
+                .setPositiveButton("Volver", (d, w) -> back.run()).setCancelable(false).show();
+            return;
+        }
+        if (!GpuDrivers.deviceHasAdreno()) {
+            dialog().setTitle("Driver de GPU")
+                .setMessage("Los drivers personalizados (Turnip/Mesa) solo funcionan en GPUs Adreno "
+                    + "(procesadores Snapdragon). Este celular usa su driver del sistema.")
+                .setPositiveButton("Volver", (d, w) -> back.run()).setCancelable(false).show();
+            return;
+        }
+        final List<GpuDrivers.Driver> drivers = gpuDrivers.installed();
+        final GpuDrivers.Driver selected = gpuDrivers.selected();
+        List<String> labels = new ArrayList<>();
+        labels.add("Driver del sistema (recomendado)");
+        int checked = 0;
+        for (int i = 0; i < drivers.size(); ++i) {
+            GpuDrivers.Driver d = drivers.get(i);
+            labels.add(d.name + (d.description.isEmpty() ? "" : " — " + d.description));
+            if (selected != null && selected.folder.equals(d.folder)) checked = i + 1;
+        }
+        dialog()
+            .setTitle("Driver de GPU")
+            .setCancelable(false)
+            .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
+                gpuDrivers.select(which == 0 ? null : drivers.get(which - 1));
+                d.dismiss();
+                back.run();
+            })
+            .setPositiveButton("Instalar driver (.zip)", (d, w) -> {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("*/*");
+                pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip",
+                    "application/x-zip-compressed", "application/octet-stream"});
+                pendingDriverRoot = gameRoot;
+                try {
+                    startActivityForResult(pick, REQUEST_DRIVER_ZIP);
+                } catch (Exception e) {
+                    Toast.makeText(this, "No hay un selector de archivos disponible.", Toast.LENGTH_LONG).show();
+                    back.run();
+                }
+            })
+            .setNeutralButton("Eliminar…", (d, w) -> showDriverRemoval(gameRoot, drivers))
+            .setNegativeButton("Volver", (d, w) -> back.run())
+            .show();
+    }
+
+    private void showDriverRemoval(File gameRoot, List<GpuDrivers.Driver> drivers) {
+        if (drivers.isEmpty()) {
+            showDriverManager(gameRoot);
+            return;
+        }
+        String[] names = new String[drivers.size()];
+        for (int i = 0; i < names.length; ++i) names[i] = drivers.get(i).name;
+        dialog().setTitle("Eliminar driver")
+            .setCancelable(false)
+            .setItems(names, (d, which) -> {
+                gpuDrivers.remove(drivers.get(which));
+                showDriverManager(gameRoot);
+            })
+            .setNegativeButton("Volver", (d, w) -> showDriverManager(gameRoot))
+            .show();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_DRIVER_ZIP) return;
+        final File gameRoot = pendingDriverRoot;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            if (gameRoot != null) showDriverManager(gameRoot);
+            return;
+        }
+        final Uri zip = data.getData();
+        Toast.makeText(this, "Instalando driver…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String message;
+            try {
+                GpuDrivers.Driver driver = gpuDrivers.install(zip);
+                gpuDrivers.select(driver);
+                message = "Driver instalado y seleccionado: " + driver.name;
+            } catch (Exception e) {
+                message = "No se pudo instalar el driver: " + e.getMessage();
+            }
+            final String result = message;
+            runOnUiThread(() -> {
+                Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                if (gameRoot != null) showDriverManager(gameRoot);
+            });
+        }, "GpuDriverInstall").start();
+    }
+
+    // --- Problem reports ------------------------------------------------------------------
+
+    private void showReport(File gameRoot, boolean fromCrash, Runnable after) {
+        final SessionLog.Report report = sessionLog.build(this, gameRoot, loadedRegion,
+            startRequested ? nativeActiveRenderer() : readConfigValue("Rendering", "backend"),
+            gpuDrivers.describe(gpuDrivers.selected()), String.join("\n", readConfig()), fromCrash);
+        String where = report.file != null
+            ? "\n\nSe guardó el reporte completo en:\nMemoria interna/" + BuildConfig.GAME_FOLDER + "/logs/"
+              + report.file.getName() + "\n\nEn GitHub se abrirá un reporte ya rellenado: describe qué pasó y "
+              + "adjunta ese archivo."
+            : "";
+        dialog()
+            .setTitle("Enviar reporte de errores")
+            .setMessage(report.summary + where)
+            .setCancelable(false)
+            .setPositiveButton("Abrir GitHub", (d, w) -> {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, report.issueUrl));
+                } catch (Exception e) {
+                    Toast.makeText(this, "No hay un navegador disponible.", Toast.LENGTH_LONG).show();
+                }
+                if (after != null) after.run();
+            })
+            .setNeutralButton("Compartir", (d, w) -> {
+                Intent share = new Intent(Intent.ACTION_SEND);
+                share.setType("text/plain");
+                share.putExtra(Intent.EXTRA_SUBJECT, "Reporte " + BuildConfig.VERSION_NAME);
+                String text = report.fullText;
+                if (text.length() > 90_000) text = text.substring(text.length() - 90_000);
+                share.putExtra(Intent.EXTRA_TEXT, text);
+                startActivity(Intent.createChooser(share, "Compartir reporte"));
+                if (after != null) after.run();
+            })
+            .setNegativeButton("Cerrar", (d, w) -> { if (after != null) after.run(); })
             .show();
     }
 

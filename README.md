@@ -110,6 +110,9 @@ El radar está arriba a la izquierda, donde no lo tapa el pulgar. Si el botón L
 - Pantalla de presentación y nuevo icono adaptativo que ocupa todo el espacio en el launcher.
 - **Arreglado el extractor de ISO:** se saltaba en silencio los archivos que aparecían en el segundo sector de un directorio del disco (por ejemplo `SPANISH.GXT` y los videos de VCS). Si preparaste tu copia con una versión anterior, **vuelve a extraerla**.
 - LCS: la tecla W del teclado ahora acelera dentro de un vehículo, igual que en VCS.
+- **Lanzador antes de jugar:** al abrir la app aparece un menú con *Jugar*, el idioma (discos europeos), el **driver de GPU** y **Enviar reporte de errores**.
+- **Drivers de GPU personalizados (Adreno/Snapdragon):** instala un driver Turnip/Mesa u otro compatible con AdrenoTools desde su `.zip` (el formato con `meta.json`) y elígelo en el lanzador. Si algo falla, vuelve a *Driver del sistema*. Solo para GPUs Adreno y la versión de 64 bits.
+- **Reportes de errores a GitHub:** la app guarda el log de cada sesión. Si el juego se cierra inesperadamente, al volver a abrirla ofrece enviar el reporte; también desde ⚙ o el lanzador. Se guarda un archivo completo en `Memoria interna/VCS/logs` (o `LCS/logs`) y se abre GitHub con el reporte ya rellenado para adjuntarlo.
 
 ### Novedades de la 0.4.0
 

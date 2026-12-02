@@ -3,9 +3,15 @@
 #include "display_window_android.hpp"
 #include "vcs_config.hpp"
 
-#define VK_USE_PLATFORM_ANDROID_KHR 1
-#include <vulkan/vulkan.h>
+// Entry points through volk (VK_NO_PROTOTYPES, VK_USE_PLATFORM_ANDROID_KHR
+// come from CMake): loaded from the system's libvulkan, or from a custom
+// driver opened with libadrenotools.
+#include "volk.h"
 #include <android/log.h>
+#include <dlfcn.h>
+#if defined(PSPRECOMP_HAVE_ADRENOTOOLS)
+#include <adrenotools/driver.h>
+#endif
 #include <android/native_window.h>
 #include <sys/system_properties.h>
 
@@ -994,7 +1000,53 @@ void clamp_targets_to_limits(VulkanPreview &s) {
     s.world_height = shrink(s.world_height, kWorldHeight);
 }
 
+struct CustomDriverChoice {
+    std::string directory;   // ends with '/', inside the app's private files
+    std::string library;     // e.g. libvulkan_freedreno.so
+    std::string hook_directory;  // the app's nativeLibraryDir
+};
+CustomDriverChoice &custom_driver_choice() {
+    static CustomDriverChoice choice;
+    return choice;
+}
+
+// Loads the Vulkan entry points: from the custom driver when one is chosen
+// and opens, otherwise from the system loader. A driver that fails to open
+// falls back to the system one rather than to no Vulkan at all.
+bool load_vulkan_entry_points(std::string &error) {
+    const CustomDriverChoice &choice = custom_driver_choice();
+#if defined(PSPRECOMP_HAVE_ADRENOTOOLS)
+    if (!choice.library.empty()) {
+        void *handle = adrenotools_open_libvulkan(
+            RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, choice.hook_directory.c_str(),
+            choice.directory.c_str(), choice.library.c_str(), nullptr, nullptr);
+        auto gipa = handle != nullptr
+            ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(handle, "vkGetInstanceProcAddr"))
+            : nullptr;
+        if (gipa != nullptr) {
+            volkInitializeCustom(gipa);
+            __android_log_print(ANDROID_LOG_INFO, "VCSVulkan", "custom GPU driver: %s%s",
+                                choice.directory.c_str(), choice.library.c_str());
+            return true;
+        }
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan",
+            "custom GPU driver %s%s did not open (%s); using the system driver",
+            choice.directory.c_str(), choice.library.c_str(), dlerror());
+    }
+#else
+    if (!choice.library.empty())
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan",
+                            "custom GPU drivers need the arm64 build; using the system driver");
+#endif
+    if (volkInitialize() != VK_SUCCESS) {
+        error = "No Vulkan loader on this device";
+        return false;
+    }
+    return true;
+}
+
 bool create_backend(VulkanPreview &s, std::string &error) {
+    if (!load_vulkan_entry_points(error)) return false;
     std::uint32_t instance_extension_count = 0u;
     vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, nullptr);
     std::vector<VkExtensionProperties> instance_extensions(instance_extension_count);
@@ -1018,6 +1070,7 @@ bool create_backend(VulkanPreview &s, std::string &error) {
         error = "vkCreateInstance failed";
         return false;
     }
+    volkLoadInstance(s.instance);
     std::uint32_t count{};
     if (vkEnumeratePhysicalDevices(s.instance, &count, nullptr) != VK_SUCCESS || count == 0u) {
         error = "No Vulkan GPU found";
@@ -1099,6 +1152,7 @@ bool create_backend(VulkanPreview &s, std::string &error) {
         error = "vkCreateDevice failed";
         return false;
     }
+    volkLoadDevice(s.device);
     vkGetDeviceQueue(s.device, s.queue_family, 0u, &s.queue);
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -2700,4 +2754,20 @@ void ge_gpu_backend_mark_window_presented() noexcept {
 }
 GeGpuBackendReport ge_gpu_backend_report() { return state().report; }
 } // namespace vk_impl
+
+void ge_gpu_backend_set_custom_driver(const std::string &directory, const std::string &library,
+                                      const std::string &hook_directory) {
+    auto &choice = vk_impl::custom_driver_choice();
+    choice.directory = directory.empty() || directory.back() == '/' ? directory : directory + "/";
+    choice.library = library;
+    choice.hook_directory = hook_directory;
+}
+
+bool ge_gpu_backend_custom_drivers_supported() noexcept {
+#if defined(PSPRECOMP_HAVE_ADRENOTOOLS)
+    return true;
+#else
+    return false;
+#endif
+}
 } // namespace vcs

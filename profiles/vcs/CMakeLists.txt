@@ -185,6 +185,20 @@ if(ANDROID)
     target_link_libraries(vcs_at3_standalone PRIVATE log)
     set_target_properties(vcs_at3_standalone PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+    # Vulkan through volk (MIT): every entry point is loaded at run time, so
+    # the backend can take them from a custom driver instead of the system's.
+    enable_language(C)
+    set(VCS_VOLK_DIR "${VCS_PROFILE_DIR}/third_party/volk")
+    # Custom GPU drivers (Turnip/Mesa and others for Adreno) through
+    # libadrenotools (BSD-2), which loads them into a private linker namespace.
+    # arm64 only; it also builds the hook libraries the app packs.
+    set(VCS_HAVE_ADRENOTOOLS OFF)
+    if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        add_subdirectory("${VCS_PROFILE_DIR}/third_party/libadrenotools"
+                         "${CMAKE_CURRENT_BINARY_DIR}/libadrenotools")
+        set(VCS_HAVE_ADRENOTOOLS ON)
+    endif()
+
     # One guest core per regional executable: the host sources compiled for
     # that region (PSPRECOMP_REGION_EU switches the address-keyed patches) and
     # that executable's AOT corpus. The app packs one shared library per core
@@ -217,8 +231,23 @@ if(ANDROID)
             host/display_window_android.cpp
             host/audio_output_android.cpp
             host/vcs_media_decoder_android.cpp
+            "${VCS_VOLK_DIR}/volk.c"
             ${core_generated}
         )
+        # Only the Vulkan backend and volk see the loader settings: changing a
+        # target-wide flag would recompile every generated unit.
+        set(vulkan_sources host/ge_gpu_backend_vulkan.cpp "${VCS_VOLK_DIR}/volk.c")
+        set(vulkan_definitions VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
+        set(vulkan_includes "${VCS_VOLK_DIR}")
+        if(VCS_HAVE_ADRENOTOOLS)
+            list(APPEND vulkan_definitions PSPRECOMP_HAVE_ADRENOTOOLS=1)
+            list(APPEND vulkan_includes "${VCS_PROFILE_DIR}/third_party/libadrenotools/include")
+            # LINK_ONLY: no usage requirements, so no new flags on other sources.
+            target_link_libraries(${target} PRIVATE $<LINK_ONLY:adrenotools>)
+        endif()
+        set_source_files_properties(${vulkan_sources} TARGET_DIRECTORY ${target} PROPERTIES
+            COMPILE_DEFINITIONS "${vulkan_definitions}"
+            INCLUDE_DIRECTORIES "${vulkan_includes}")
         target_include_directories(${target} PRIVATE
             "${VCS_PROFILE_DIR}/host"
             "${generated_dir}"

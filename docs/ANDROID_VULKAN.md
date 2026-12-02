@@ -95,3 +95,21 @@ Mali/PowerVR drivers lack), depth invalidated after every pass, vertex buffer
 orphaned per frame, and an EGL window surface presented with a flipped
 `glBlitFramebuffer`. Targets store the PSP's top row at row 0, so only the
 final blit flips.
+
+## Custom drivers and problem reports (0.5.0)
+
+- Vulkan entry points come from **volk** (`third_party/volk`, MIT): the
+  backend no longer links libvulkan's prototypes, so it can take them from a
+  custom driver. With one selected, `libadrenotools`
+  (`third_party/libadrenotools`, BSD-2, arm64 only) opens it in a private
+  linker namespace (`adrenotools_open_libvulkan`, `ADRENOTOOLS_DRIVER_CUSTOM`)
+  and its `vkGetInstanceProcAddr` seeds volk; a driver that does not open
+  falls back to the system one. The hooks load from `nativeLibraryDir`, so the
+  APK uses `useLegacyPackaging` (extracted native libraries). Drivers are
+  unpacked from AdrenoTools packages (`meta.json` + `.so`) into
+  `files/gpu_drivers/<name>` by `GpuDrivers.java`.
+- `SessionLog.java` writes each session's own logcat lines to
+  `files/logs/session.log` (the previous one is kept); a fatal signal,
+  uncaught exception or game stop on error in it triggers the crash prompt.
+  Reports go to `<game folder>/logs/reporte-*.txt` and a pre-filled
+  `issues/new` link on the flavor's repository (`BuildConfig.ISSUES_REPO`).

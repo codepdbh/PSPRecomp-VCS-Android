@@ -235,6 +235,19 @@ Java_com_psprecomp_vcs_MainActivity_nativeSetSurface(JNIEnv *env, jclass, jobjec
     if (window != nullptr) ANativeWindow_release(window);
 }
 
+// The custom Vulkan driver for the next start (empty library: the system's).
+extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeSetGpuDriver(JNIEnv *env, jclass, jstring directory,
+                                                      jstring library, jstring hook_directory) {
+    vcs::ge_gpu_backend_set_custom_driver(java_string(env, directory), java_string(env, library),
+                                          java_string(env, hook_directory));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeCustomDriversSupported(JNIEnv *, jclass) {
+    return vcs::ge_gpu_backend_custom_drivers_supported() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_psprecomp_vcs_MainActivity_nativeVehicleReads(JNIEnv *, jclass) {
     return static_cast<jlong>(vcs::vcs_vehicle_control_reads());
