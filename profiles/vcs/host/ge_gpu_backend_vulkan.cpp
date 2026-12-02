@@ -71,6 +71,9 @@ struct GpuTransform {
 };
 static_assert(sizeof(GpuTransform) == 160u, "must match the std430 Transform");
 constexpr std::uint32_t kMaxHardwareTransforms = 8192u;
+// Textures retired while a frame is in flight before the game thread waits
+// for it anyway; bounds the extra descriptor sets and memory they hold.
+constexpr std::uint32_t kMaxRetiredTextures = 512u;
 // Fragment push constants overlap the vertex range (0..95, which holds the
 // hardware-transform control at 80), so their pushes name both stages.
 constexpr VkShaderStageFlags kFragmentPushStages =
@@ -174,6 +177,10 @@ struct VulkanPreview {
     std::vector<GeGpuVertex> vertices;
     std::vector<DrawBatch> batches;
     std::unordered_map<std::uint64_t, Texture> textures;
+    // Evicted or replaced while the frame in flight may still sample them:
+    // destroyed when that frame is collected, instead of stalling the game
+    // thread on the GPU at every eviction (stutter at 60 FPS in busy streets).
+    std::vector<Texture> retired_textures;
     std::uint64_t texture_bytes{};
     std::vector<std::byte> last_texture_rgba;
     std::vector<std::byte> frame_rgba;
@@ -423,6 +430,7 @@ void destroy_backend(VulkanPreview &s) {
         if (s.transform_layout != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(s.device, s.transform_layout, nullptr);
         for (auto &[key, texture] : s.textures) destroy_texture(s, texture);
+        for (Texture &texture : s.retired_textures) destroy_texture(s, texture);
         for (VkPipeline pipeline : s.pipelines)
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(s.device, pipeline, nullptr);
         if (s.pipeline_layout != VK_NULL_HANDLE)
@@ -653,12 +661,16 @@ bool create_pipeline(VulkanPreview &s) {
     // (each texture owns its image memory).
     VkPhysicalDeviceProperties device_properties{};
     vkGetPhysicalDeviceProperties(s.physical, &device_properties);
+    // Headroom for the backend's own allocations and for retired textures,
+    // which keep theirs until the frame in flight is collected.
+    const std::uint32_t reserved_allocations = 256u + kMaxRetiredTextures;
     const std::uint32_t allocation_budget =
-        device_properties.limits.maxMemoryAllocationCount > 256u
-            ? device_properties.limits.maxMemoryAllocationCount - 256u : 256u;
+        device_properties.limits.maxMemoryAllocationCount > reserved_allocations + 256u
+            ? device_properties.limits.maxMemoryAllocationCount - reserved_allocations : 256u;
     s.texture_capacity = std::max<std::uint32_t>(256u, std::min<std::uint32_t>(
         vcs_configuration().rendering.texture_cache_entries, std::min(allocation_budget, 8192u)));
-    const std::uint32_t pool_sets = s.texture_capacity + 16u;
+    // + room for textures retired this frame (see retire_texture).
+    const std::uint32_t pool_sets = s.texture_capacity + 16u + kMaxRetiredTextures;
     VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pool_sets};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -1500,6 +1512,24 @@ bool ge_gpu_backend_upload_decoded_texture_chain(const GeGpuDrawDescriptor &draw
 }
 void wait_in_flight(VulkanPreview &s);  // defined with the frame submission below
 
+// Takes a texture out of use. Destroyed now when no frame can be sampling it,
+// otherwise when the frame in flight is collected.
+void retire_texture(VulkanPreview &s, Texture &texture) {
+    if (!s.frame_in_flight || s.fence_waited) {
+        destroy_texture(s, texture);
+        return;
+    }
+    if (s.retired_textures.size() >= kMaxRetiredTextures) {
+        wait_in_flight(s);
+        for (Texture &retired : s.retired_textures) destroy_texture(s, retired);
+        s.retired_textures.clear();
+        destroy_texture(s, texture);
+        return;
+    }
+    s.retired_textures.push_back(texture);
+    texture = {};
+}
+
 bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescriptor &draw,
     std::uint32_t width, std::uint32_t height, std::uint32_t,
     std::vector<std::byte> rgba) noexcept {
@@ -1519,16 +1549,39 @@ bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescripto
     const std::uint64_t base_bytes = static_cast<std::uint64_t>(width) * height * 4u;
     if (base_bytes > kTextureBudget) return false;
     const std::uint64_t replaced_bytes = found == s.textures.end() ? 0u : found->second.bytes;
-    while ((found == s.textures.end() && s.textures.size() >= kTextureEntries) ||
-           s.texture_bytes - replaced_bytes + base_bytes > kTextureBudget) {
-        auto victim = s.textures.end();
-        for (auto it = s.textures.begin(); it != s.textures.end(); ++it) {
-            if (it->first == key) continue;
-            if (it->second.checked_frame >= s.report.game_frames) continue;
-            if (victim == s.textures.end() ||
-                it->second.checked_frame < victim->second.checked_frame) victim = it;
+    const bool over_entries = found == s.textures.end() && s.textures.size() >= kTextureEntries;
+    const bool over_bytes = s.texture_bytes - replaced_bytes + base_bytes > kTextureBudget;
+    if (over_entries || over_bytes) {
+        // Evict in one batch, oldest first, down to 90% of both limits, so a
+        // drive through new streets frees room once rather than one texture
+        // per upload (each of which was a full scan of the cache).
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates;   // checked_frame, key
+        candidates.reserve(s.textures.size());
+        for (const auto &[candidate_key, candidate] : s.textures) {
+            if (candidate_key == key || candidate.checked_frame >= s.report.game_frames) continue;
+            candidates.emplace_back(candidate.checked_frame, candidate_key);
         }
-        if (victim == s.textures.end()) {
+        std::sort(candidates.begin(), candidates.end());
+        const std::size_t entry_target = kTextureEntries - std::max<std::size_t>(1u, kTextureEntries / 10u);
+        const std::uint64_t byte_target = kTextureBudget - kTextureBudget / 10u;
+        std::size_t next = 0u;
+        const auto still_over = [&] {
+            const bool entries = found == s.textures.end() && s.textures.size() >= kTextureEntries;
+            const bool bytes = s.texture_bytes - replaced_bytes + base_bytes > kTextureBudget;
+            return entries || bytes;
+        };
+        while (next < candidates.size() &&
+               (still_over() || s.textures.size() > entry_target ||
+                s.texture_bytes - replaced_bytes + base_bytes > byte_target)) {
+            const auto victim = s.textures.find(candidates[next++].second);
+            if (victim == s.textures.end()) continue;
+            s.texture_bytes -= victim->second.bytes;
+            retire_texture(s, victim->second);
+            s.textures.erase(victim);
+            ++s.report.evicted_textures;
+        }
+        found = s.textures.find(key);
+        if (still_over()) {
             static unsigned logged_refusals = 0u;
             if (logged_refusals < 20u) {
                 ++logged_refusals;
@@ -1538,11 +1591,6 @@ bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescripto
             }
             return false;
         }
-        s.texture_bytes -= victim->second.bytes;
-        wait_in_flight(s);  // the frame in flight may still sample it
-        destroy_texture(s, victim->second);
-        s.textures.erase(victim);
-        ++s.report.evicted_textures;
     }
     Texture texture{};
     try {
@@ -1569,8 +1617,7 @@ bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescripto
             ++s.report.unique_texture_image_keys;
         } else {
             s.texture_bytes -= found->second.bytes;
-            wait_in_flight(s);
-            destroy_texture(s, found->second);
+            retire_texture(s, found->second);
             found->second = texture;
             s.texture_bytes += base_bytes;
         }
@@ -2108,6 +2155,8 @@ void wait_in_flight(VulkanPreview &s) {
 bool collect_in_flight(VulkanPreview &s) {
     if (!s.frame_in_flight) return false;
     wait_in_flight(s);
+    for (Texture &texture : s.retired_textures) destroy_texture(s, texture);
+    s.retired_textures.clear();
     for (auto &[key, texture] : s.textures) {
         if (!texture.pending || !texture.recorded) continue;
         destroy_buffer(s, texture.staging);
