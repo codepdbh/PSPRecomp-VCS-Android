@@ -1,4 +1,5 @@
 #include "display_window_android.hpp"
+#include "ge_gpu_backend.hpp"
 #include "vcs_config.hpp"
 
 #include <android/native_window.h>
@@ -35,6 +36,14 @@ int camera_response(float delta) {
     return static_cast<int>(std::lround(delta < 0.0f ? -magnitude : magnitude));
 }
 std::atomic_bool g_first_frame{};
+// Bumped whenever Java hands over a different surface (or none), so a GPU
+// backend presenting to the window knows to rebuild its swapchain/EGL surface.
+std::atomic<std::uint64_t> g_surface_generation{1u};
+
+void note_first_frame() {
+    if (!g_first_frame.exchange(true, std::memory_order_relaxed))
+        ::android_game_runtime_set_status("Juego en marcha. Usa el control táctil.");
+}
 
 // Geometry last applied to g_window; 0 forces a reset (new surface).
 std::uint32_t g_buffer_width{};
@@ -66,13 +75,16 @@ void present_rgba_locked(const std::byte *pixels, std::uint32_t width,
                     source + static_cast<std::size_t>(y) * width * 4u, row_bytes);
     }
     ANativeWindow_unlockAndPost(g_window);
-    if (!g_first_frame.exchange(true, std::memory_order_relaxed))
-        ::android_game_runtime_set_status("Juego en marcha. Usa el control táctil.");
+    note_first_frame();
 }
 } // namespace
 
 void display_window_set_surface(ANativeWindow *window) noexcept {
     std::lock_guard lock(g_mutex);
+    // surfaceChanged hands the same surface over again; only a different one
+    // (or losing it) invalidates what a GPU backend built on it.
+    if (window == g_window) return;
+    g_surface_generation.fetch_add(1u, std::memory_order_acq_rel);
     if (window != nullptr) ANativeWindow_acquire(window);
     if (g_window != nullptr) ANativeWindow_release(g_window);
     g_window = window;
@@ -100,17 +112,42 @@ void display_window_set_camera_stick(int x, int y) noexcept {
 bool display_window_enabled() { return true; }
 void display_window_start() {}
 void display_window_set_status(const char *) {}
-void display_window_set_aspect_lock(bool) noexcept {}
+// Movies: presented at their own 480x272 shape. Honoured by the GPU
+// presenters, which scale the frame themselves; the CPU path leaves the
+// scaling to the compositor and stretches.
+std::atomic_bool g_aspect_lock{};
+void display_window_set_aspect_lock(bool locked) noexcept {
+    g_aspect_lock.store(locked, std::memory_order_relaxed);
+}
+bool display_window_aspect_locked() noexcept { return g_aspect_lock.load(std::memory_order_relaxed); }
 DisplayWindowSurface display_window_surface() {
     std::lock_guard lock(g_mutex);
     return {g_window, nullptr, g_window ? static_cast<std::uint32_t>(ANativeWindow_getWidth(g_window)) : 0u,
             g_window ? static_cast<std::uint32_t>(ANativeWindow_getHeight(g_window)) : 0u};
 }
 
+ANativeWindow *display_window_acquire_surface(std::uint64_t &generation) noexcept {
+    std::lock_guard lock(g_mutex);
+    generation = g_surface_generation.load(std::memory_order_acquire);
+    if (g_window != nullptr) ANativeWindow_acquire(g_window);
+    return g_window;
+}
+
+std::uint64_t display_window_surface_generation() noexcept {
+    return g_surface_generation.load(std::memory_order_acquire);
+}
+
+void display_window_note_gpu_present() noexcept { note_first_frame(); }
+
 void display_window_present(const psprecomp::GuestMemory &memory,
                             const FramebufferDescription &description) {
     try {
         const std::vector<std::byte> rgba = decode_framebuffer_rgba(memory, description);
+        if (ge_gpu_backend_presents_directly()) {
+            // The GPU API owns the window; a CPU lock would fail.
+            (void)ge_gpu_backend_present_software_rgba(rgba, description.width, description.height);
+            return;
+        }
         std::lock_guard lock(g_mutex);
         present_rgba_locked(rgba.data(), description.width, description.height);
     } catch (const std::exception &error) {
@@ -121,6 +158,10 @@ void display_window_present(const psprecomp::GuestMemory &memory,
 void display_window_present_rgba(std::span<const std::byte> rgba,
                                  std::uint32_t width, std::uint32_t height) {
     if (rgba.size() < static_cast<std::size_t>(width) * height * 4u) return;
+    if (ge_gpu_backend_presents_directly()) {
+        (void)ge_gpu_backend_present_software_rgba(rgba, width, height);
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     {
         std::lock_guard lock(g_mutex);

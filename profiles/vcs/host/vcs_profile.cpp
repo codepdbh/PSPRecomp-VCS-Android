@@ -8464,7 +8464,15 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             // simply leave the previous image on screen, which is the hold
             // behaviour for free, and mixing a GDI blit into the same window
             // would fight the presentation engine.
+#if defined(__ANDROID__)
+            // Android's direct presenters (Vulkan swapchain, EGL surface) also
+            // take software frames -- movies, and screens the GPU has stopped
+            // drawing -- through ge_gpu_backend_present_software_rgba, so the
+            // hand-back to the guest framebuffer still has to happen.
+            presented_gpu_frame = gpu_frame_ready || holding_gpu_frame;
+#else
             presented_gpu_frame = true;
+#endif
         } else if ((gpu_frame_ready || holding_gpu_frame) &&
                    (ge_gpu_backend_active() || gpu_color_preview_enabled())) {
             const GeGpuBackendReport gpu = ge_gpu_backend_report();

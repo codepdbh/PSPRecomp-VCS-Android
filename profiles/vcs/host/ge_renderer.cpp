@@ -1943,7 +1943,10 @@ bool software_raster_skipped(const std::array<std::uint32_t, 256> &commands) noe
     if (skip_owned) {
         const std::uint32_t owned = ge_gpu_backend_owned_framebuffer();
         if (owned != 0u && target == owned) return true;
-        if (owned != 0u && vcs_configuration().rendering.backend == RenderingBackend::Vulkan &&
+        const RenderingBackend backend = vcs_configuration().rendering.backend;
+        if (owned != 0u && (backend == RenderingBackend::Vulkan ||
+                            backend == RenderingBackend::OpenGLES ||
+                            backend == RenderingBackend::Auto) &&
             target == ge_gpu_backend_display_framebuffer()) return true;
     }
     if (skip_displayed && ge_gpu_backend_presents_directly()) {

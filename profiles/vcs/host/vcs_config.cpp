@@ -315,8 +315,21 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
             config.rendering.backend = RenderingBackend::DirectX12;
             warning(config, line, "Rendering.Backend=Vulkan is deprecated; using DirectX12");
 #endif
+        } else if (backend == "opengles" || backend == "opengl" || backend == "gles" ||
+                   backend == "gl") {
+#if defined(__ANDROID__)
+            config.rendering.backend = RenderingBackend::OpenGLES;
+#else
+            warning(config, line, "Rendering.Backend=OpenGLES requires Android");
+#endif
+        } else if (backend == "auto" || backend == "automatic") {
+#if defined(__ANDROID__)
+            config.rendering.backend = RenderingBackend::Auto;
+#else
+            config.rendering.backend = RenderingBackend::DirectX12;
+#endif
         } else
-            warning(config, line, "Rendering.Backend expects Software or DirectX12");
+            warning(config, line, "Rendering.Backend expects Auto, Vulkan, OpenGLES, Software or DirectX12");
         return;
     }
     if (key == "internalresolutionmode" || key == "internalmode") {
@@ -885,6 +898,8 @@ const char *rendering_backend_name(RenderingBackend backend) noexcept {
     case RenderingBackend::DirectX12: return "DirectX 12";
     case RenderingBackend::VulkanPreview: return "Vulkan preview";
     case RenderingBackend::Vulkan: return "Vulkan";
+    case RenderingBackend::OpenGLES: return "OpenGL ES";
+    case RenderingBackend::Auto: return "Auto";
     }
     return "Unknown";
 }

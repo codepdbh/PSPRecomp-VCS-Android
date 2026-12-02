@@ -234,6 +234,18 @@ Java_com_psprecomp_vcs_MainActivity_nativeSetSurface(JNIEnv *env, jclass, jobjec
     if (window != nullptr) ANativeWindow_release(window);
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeActiveRenderer(JNIEnv *env, jclass) {
+    // Only meaningful while the game runs; the backend is configured once.
+    if (!g_game_started.load(std::memory_order_acquire)) return env->NewStringUTF("");
+    const char *name = vcs::ge_gpu_backend_active()
+        ? vcs::ge_gpu_backend_name(vcs::GeGpuBackendKind::Vulkan) : "software";
+    if (std::string(name) == "opengles") name = "OpenGL ES";
+    else if (std::string(name) == "vulkan") name = "Vulkan";
+    else name = "Software";
+    return env->NewStringUTF(name);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_psprecomp_vcs_MainActivity_nativeSetDisplaySize(JNIEnv *, jclass, jint width, jint height) {
     if (width > 0 && height > 0)

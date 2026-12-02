@@ -599,6 +599,16 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept;
 
 void ge_gpu_backend_mark_window_presented() noexcept;
 
+#if defined(__ANDROID__)
+// Android backends that present straight to the window (Vulkan swapchain, EGL
+// window surface) own it: a CPU lock of the same ANativeWindow would fail once
+// a GPU API has connected to it. Software frames -- movies, and anything the
+// GPU did not draw -- are handed to the backend instead, which uploads them
+// and presents them the same way. Returns false when it could not.
+[[nodiscard]] bool ge_gpu_backend_present_software_rgba(
+    std::span<const std::byte> rgba, std::uint32_t width, std::uint32_t height) noexcept;
+#endif
+
 [[nodiscard]] GeGpuBackendReport ge_gpu_backend_report();
 [[nodiscard]] const char *ge_gpu_backend_name(GeGpuBackendKind kind) noexcept;
 

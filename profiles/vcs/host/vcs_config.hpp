@@ -35,6 +35,12 @@ enum class RenderingBackend : std::uint8_t {
     DirectX12,
     VulkanPreview,
     Vulkan,
+    // Android: OpenGL ES 3.0 renderer, for GPUs whose Vulkan driver is absent
+    // or unreliable (older PowerVR Rogue and Mali Midgard parts).
+    OpenGLES,
+    // Android: Vulkan, falling back to OpenGL ES and then the software GE, and
+    // choosing OpenGL ES up front on drivers known to misbehave under Vulkan.
+    Auto,
 };
 
 struct DisplayConfiguration {
@@ -92,7 +98,7 @@ struct RenderingConfiguration {
     // well, so a fresh install that never wrote an INI -- every tester who had
     // not touched the resolution, and every LCS start -- drew each frame on
     // the CPU and never uploaded a texture to the GPU.
-    RenderingBackend backend{RenderingBackend::Vulkan};
+    RenderingBackend backend{RenderingBackend::Auto};
 #else
     RenderingBackend backend{RenderingBackend::Software};
 #endif

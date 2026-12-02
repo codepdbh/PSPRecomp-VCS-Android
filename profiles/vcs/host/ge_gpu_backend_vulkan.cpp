@@ -1,9 +1,13 @@
 #include "ge_gpu_backend.hpp"
 #include "ge_gpu_vulkan_shaders.hpp"
+#include "display_window_android.hpp"
 #include "vcs_config.hpp"
 
+#define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include <android/log.h>
+#include <android/native_window.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,12 +17,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace vcs {
+namespace vk_impl {
+#include "ge_gpu_backend_api.inc"
 namespace {
 
 constexpr std::uint32_t kWidth = 480u;
@@ -79,6 +87,10 @@ struct Texture {
     VkImageView view{VK_NULL_HANDLE};
     VkDescriptorSet descriptor{VK_NULL_HANDLE};
     Buffer staging{};
+    // When the pixels were staged in the shared upload arena instead of a
+    // buffer of their own: that arena's buffer and the offset in it.
+    VkBuffer staging_source{VK_NULL_HANDLE};
+    VkDeviceSize staging_offset{};
     bool pending{};
     // Its upload has been recorded into a submitted frame; the staging buffer
     // can go once that frame's fence has signalled.
@@ -166,6 +178,55 @@ struct VulkanPreview {
     std::vector<std::byte> last_texture_rgba;
     std::vector<std::byte> frame_rgba;
     std::uint32_t display_framebuffer{};
+
+    // --- Portability and presentation (Mali, PowerVR, Xclipse, Adreno) ----
+    VkPhysicalDeviceProperties properties{};
+    // Driver pipeline cache, kept on disk: the 170 pipelines compile once per
+    // driver version instead of at every start (seconds on Mali and PowerVR).
+    VkPipelineCache pipeline_cache{VK_NULL_HANDLE};
+    std::filesystem::path pipeline_cache_path;
+    // The display pass keeps the previous frame (PSP EDRAM is persistent):
+    // the speed blur composites the world at ~70% alpha over it, and over a
+    // cleared target it turned into a plain darkening.
+    VkRenderPass display_load_pass{VK_NULL_HANDLE};
+    std::uint32_t last_display_target{};
+    // Readback memory: host-cached where the driver offers it. Reading
+    // write-combined memory with the CPU is several times slower on every
+    // mobile GPU, and this used to be the per-frame copy.
+    bool readback_coherent{true};
+    // Texture staging, two halves used alternately: the CPU fills one while
+    // the frame in flight still reads the other. Replaces a buffer and an
+    // allocation per uploaded texture, which drivers make expensive.
+    std::array<Buffer, 2> upload_arena{};
+    VkDeviceSize upload_arena_size{};
+    VkDeviceSize upload_offset{};
+    std::uint32_t upload_index{};
+    VkDeviceSize upload_alignment{16u};
+    // Device-local budget for textures, from the reported heap size.
+    std::uint64_t texture_budget_bytes{UINT64_MAX};
+    // Direct presentation through a swapchain on the app's window, instead of
+    // a readback to the CPU and a second CPU copy into the window.
+    bool surface_extensions{};
+    bool swapchain_extension{};
+    bool direct_present{};
+    bool presented_this_submit{};
+    ANativeWindow *window{};
+    std::uint64_t window_generation{};
+    bool swapchain_dirty{};
+    VkSurfaceKHR surface{VK_NULL_HANDLE};
+    VkSwapchainKHR swapchain{VK_NULL_HANDLE};
+    VkFormat swapchain_format{VK_FORMAT_UNDEFINED};
+    VkExtent2D swapchain_extent{};
+    std::vector<VkImage> swapchain_images;
+    std::vector<VkSemaphore> render_done;
+    VkSemaphore acquire_semaphore{VK_NULL_HANDLE};
+    // Software frames (movies) on their way to the swapchain.
+    VkImage software_image{VK_NULL_HANDLE};
+    VkDeviceMemory software_memory{VK_NULL_HANDLE};
+    std::uint32_t software_width{};
+    std::uint32_t software_height{};
+    Buffer software_staging{};
+    VkDeviceSize software_staging_bytes{};
 };
 
 VulkanPreview &state() {
@@ -273,7 +334,7 @@ std::uint64_t texture_key(const GeGpuDrawDescriptor &draw) noexcept {
 }
 
 bool create_buffer(VulkanPreview &s, VkDeviceSize bytes, VkBufferUsageFlags usage,
-                   Buffer &buffer);
+                   Buffer &buffer, bool cpu_reads = false, bool *coherent = nullptr);
 
 // The descriptor set through which every draw's vertex shader reads the
 // hardware-transform constants (set 1).
@@ -302,7 +363,7 @@ bool create_transform_set(VulkanPreview &s) {
 }
 
 bool create_buffer(VulkanPreview &s, VkDeviceSize bytes, VkBufferUsageFlags usage,
-                   Buffer &buffer) {
+                   Buffer &buffer, bool cpu_reads, bool *coherent) {
     VkBufferCreateInfo description{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     description.size = bytes;
     description.usage = usage;
@@ -310,8 +371,25 @@ bool create_buffer(VulkanPreview &s, VkDeviceSize bytes, VkBufferUsageFlags usag
     if (vkCreateBuffer(s.device, &description, nullptr, &buffer.handle) != VK_SUCCESS) return false;
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(s.device, buffer.handle, &requirements);
-    const std::uint32_t type = memory_type(s.physical, requirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    std::uint32_t type = UINT32_MAX;
+    if (cpu_reads) {
+        // Cached first (coherent if possible): what the CPU reads back.
+        type = memory_type(s.physical, requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (type != UINT32_MAX) {
+            if (coherent != nullptr) *coherent = true;
+        } else {
+            type = memory_type(s.physical, requirements.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (type != UINT32_MAX && coherent != nullptr) *coherent = false;
+        }
+    }
+    if (type == UINT32_MAX) {
+        type = memory_type(s.physical, requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (coherent != nullptr) *coherent = true;
+    }
     if (type == UINT32_MAX) return false;
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     allocation.allocationSize = requirements.size;
@@ -321,9 +399,22 @@ bool create_buffer(VulkanPreview &s, VkDeviceSize bytes, VkBufferUsageFlags usag
     return vkMapMemory(s.device, buffer.memory, 0u, bytes, 0u, &buffer.mapped) == VK_SUCCESS;
 }
 
+void destroy_swapchain(VulkanPreview &s);
+void destroy_presentation(VulkanPreview &s);
+bool ensure_swapchain(VulkanPreview &s);
+void save_pipeline_cache(VulkanPreview &s);
+
 void destroy_backend(VulkanPreview &s) {
     if (s.device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(s.device);
+        destroy_presentation(s);
+        for (Buffer &arena : s.upload_arena) destroy_buffer(s, arena);
+        if (s.pipeline_cache != VK_NULL_HANDLE) {
+            save_pipeline_cache(s);
+            vkDestroyPipelineCache(s.device, s.pipeline_cache, nullptr);
+        }
+        if (s.display_load_pass != VK_NULL_HANDLE)
+            vkDestroyRenderPass(s.device, s.display_load_pass, nullptr);
         destroy_buffer(s, s.vertices_gpu);
         destroy_buffer(s, s.transforms_gpu);
         destroy_buffer(s, s.readback);
@@ -376,6 +467,8 @@ void destroy_backend(VulkanPreview &s) {
         if (s.command_pool != VK_NULL_HANDLE)
             vkDestroyCommandPool(s.device, s.command_pool, nullptr);
         vkDestroyDevice(s.device, nullptr);
+    } else if (s.window != nullptr) {
+        ANativeWindow_release(s.window);
     }
     if (s.instance != VK_NULL_HANDLE) vkDestroyInstance(s.instance, nullptr);
     s = {};
@@ -502,6 +595,15 @@ bool create_pipeline(VulkanPreview &s) {
     pass.dependencyCount = 1u;
     pass.pDependencies = &dependency;
     if (vkCreateRenderPass(s.device, &pass, nullptr, &s.render_pass) != VK_SUCCESS) return false;
+    // Same attachments, loading the previous display image: compatible with
+    // the pipelines and the framebuffer built for render_pass.
+    std::array<VkAttachmentDescription, 2> load_attachments = attachments;
+    load_attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    load_attachments[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pass.pAttachments = load_attachments.data();
+    if (vkCreateRenderPass(s.device, &pass, nullptr, &s.display_load_pass) != VK_SUCCESS)
+        return false;
+    pass.pAttachments = attachments.data();
 
     VkFramebufferCreateInfo framebuffer{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     framebuffer.renderPass = s.render_pass;
@@ -748,19 +850,158 @@ bool create_pipeline(VulkanPreview &s) {
             ? VK_TRUE : VK_FALSE;
         depth_state.depthCompareOp = depth_enabled ? compare[state >> 2u] : VK_COMPARE_OP_ALWAYS;
         stages[1].module = textured ? s.textured_shader : s.fragment_shader;
-        if (vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1u, &description,
+        if (vkCreateGraphicsPipelines(s.device, s.pipeline_cache, 1u, &description,
                                       nullptr, &s.pipelines[index]) != VK_SUCCESS) return false;
         if (depth_enabled) ++s.report.depth_pipeline_variants_created;
     }
     return true;
 }
 
+const char *vendor_name(std::uint32_t vendor) noexcept {
+    switch (vendor) {
+    case 0x5143u: return "Qualcomm Adreno";
+    case 0x13B5u: return "ARM Mali";
+    case 0x1010u: return "Imagination PowerVR";
+    case 0x144Du: return "Samsung Xclipse";
+    case 0x1002u: return "AMD";
+    case 0x10DEu: return "NVIDIA";
+    case 0x8086u: return "Intel";
+    case 0x19E5u: return "Huawei";
+    case 0x14E4u: return "Broadcom";
+    default: return "unknown";
+    }
+}
+
+std::string system_property(const char *name) {
+    char value[PROP_VALUE_MAX]{};
+    return __system_property_get(name, value) > 0 ? std::string(value) : std::string();
+}
+
+// Drivers whose Vulkan support is known to break emulators of this kind, and
+// that run better on their OpenGL ES driver: PowerVR Rogue GE8xxx (Helio
+// P/G/A-series MediaTek and many budget phones), Mali Midgard (T6xx-T8xx) and
+// anything that only reaches Vulkan 1.0. Only consulted in Backend=Auto; an
+// explicit Backend=Vulkan always tries Vulkan.
+const char *auto_mode_denial(const VkPhysicalDeviceProperties &properties) {
+    const std::string name = properties.deviceName;
+    if (properties.vendorID == 0x1010u &&
+        (name.find("GE8") != std::string::npos || name.find("GX6") != std::string::npos ||
+         name.find("G6") != std::string::npos))
+        return "PowerVR Rogue Vulkan driver";
+    if (properties.vendorID == 0x13B5u && name.find("Mali-T") != std::string::npos)
+        return "Mali Midgard Vulkan driver";
+    if (VK_API_VERSION_MAJOR(properties.apiVersion) == 1u &&
+        VK_API_VERSION_MINOR(properties.apiVersion) == 0u)
+        return "Vulkan 1.0 driver";
+    return nullptr;
+}
+
+bool has_extension(const std::vector<VkExtensionProperties> &list, const char *name) {
+    return std::any_of(list.begin(), list.end(), [name](const VkExtensionProperties &e) {
+        return std::strcmp(e.extensionName, name) == 0;
+    });
+}
+
+bool direct_present_requested() {
+    const char *value = std::getenv("PSPRECOMP_ANDROID_DIRECT_PRESENT");
+    return value == nullptr || *value == '\0' || *value != '0';
+}
+
+void load_pipeline_cache(VulkanPreview &s) {
+    std::vector<char> data;
+    if (!s.pipeline_cache_path.empty()) {
+        std::ifstream input(s.pipeline_cache_path, std::ios::binary);
+        if (input) data.assign(std::istreambuf_iterator<char>(input), {});
+    }
+    // Hand the driver only a cache that was written by this very device and
+    // driver: some (older Mali and PowerVR) do not validate it themselves.
+    if (data.size() >= 16u + VK_UUID_SIZE) {
+        std::uint32_t header[4]{};
+        std::memcpy(header, data.data(), sizeof(header));
+        if (header[0] < 16u + VK_UUID_SIZE || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+            header[2] != s.properties.vendorID || header[3] != s.properties.deviceID ||
+            std::memcmp(data.data() + 16, s.properties.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+            data.clear();
+    } else {
+        data.clear();
+    }
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.empty() ? nullptr : data.data();
+    if (vkCreatePipelineCache(s.device, &info, nullptr, &s.pipeline_cache) != VK_SUCCESS) {
+        info.initialDataSize = 0u;
+        info.pInitialData = nullptr;
+        if (vkCreatePipelineCache(s.device, &info, nullptr, &s.pipeline_cache) != VK_SUCCESS)
+            s.pipeline_cache = VK_NULL_HANDLE;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "VCSVulkan", "pipeline cache: %zu bytes loaded",
+                        data.size());
+}
+
+void save_pipeline_cache(VulkanPreview &s) {
+    if (s.pipeline_cache == VK_NULL_HANDLE || s.pipeline_cache_path.empty()) return;
+    std::size_t size = 0u;
+    if (vkGetPipelineCacheData(s.device, s.pipeline_cache, &size, nullptr) != VK_SUCCESS ||
+        size == 0u) return;
+    std::vector<char> data(size);
+    if (vkGetPipelineCacheData(s.device, s.pipeline_cache, &size, data.data()) != VK_SUCCESS)
+        return;
+    const std::filesystem::path temporary = s.pipeline_cache_path.string() + ".tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) return;
+        output.write(data.data(), static_cast<std::streamsize>(size));
+        if (!output) return;
+    }
+    std::error_code ignored;
+    std::filesystem::rename(temporary, s.pipeline_cache_path, ignored);
+}
+
+// Keeps the two render targets inside what the device can allocate and bind.
+// PowerVR and older Mali parts stop at 4096 or 8192; the configured 4x of a
+// 21:9 panel would otherwise fail to create and drop the game to software.
+void clamp_targets_to_limits(VulkanPreview &s) {
+    const VkPhysicalDeviceLimits &limits = s.properties.limits;
+    const std::uint32_t max_width = std::min(limits.maxImageDimension2D, limits.maxFramebufferWidth);
+    const std::uint32_t max_height = std::min(limits.maxImageDimension2D, limits.maxFramebufferHeight);
+    if (max_width == 0u || max_height == 0u) return;
+    const double scale = std::min({1.0,
+        static_cast<double>(max_width) / std::max(s.world_width, s.display_width),
+        static_cast<double>(max_height) / std::max(s.world_height, s.display_height)});
+    if (scale >= 1.0) return;
+    const auto shrink = [scale](std::uint32_t value, std::uint32_t floor) {
+        return std::max(floor, static_cast<std::uint32_t>(value * scale));
+    };
+    __android_log_print(ANDROID_LOG_WARN, "VCSVulkan",
+        "render targets %ux%u/%ux%u exceed the device limit %ux%u; scaled by %.3f",
+        s.display_width, s.display_height, s.world_width, s.world_height,
+        max_width, max_height, scale);
+    s.display_width = shrink(s.display_width, kWidth);
+    s.display_height = shrink(s.display_height, kHeight);
+    s.world_width = shrink(s.world_width, kWorldWidth);
+    s.world_height = shrink(s.world_height, kWorldHeight);
+}
+
 bool create_backend(VulkanPreview &s, std::string &error) {
+    std::uint32_t instance_extension_count = 0u;
+    vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, nullptr);
+    std::vector<VkExtensionProperties> instance_extensions(instance_extension_count);
+    vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count,
+                                           instance_extensions.data());
+    s.surface_extensions = has_extension(instance_extensions, VK_KHR_SURFACE_EXTENSION_NAME) &&
+        has_extension(instance_extensions, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    std::vector<const char *> enabled_instance_extensions;
+    if (s.surface_extensions) {
+        enabled_instance_extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        enabled_instance_extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    }
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "VCS Android";
     application.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo instance{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance.pApplicationInfo = &application;
+    instance.enabledExtensionCount = static_cast<std::uint32_t>(enabled_instance_extensions.size());
+    instance.ppEnabledExtensionNames = enabled_instance_extensions.data();
     if (vkCreateInstance(&instance, nullptr, &s.instance) != VK_SUCCESS) {
         error = "vkCreateInstance failed";
         return false;
@@ -793,6 +1034,45 @@ bool create_backend(VulkanPreview &s, std::string &error) {
         error = "No Vulkan graphics queue found";
         return false;
     }
+    vkGetPhysicalDeviceProperties(s.physical, &s.properties);
+    __android_log_print(ANDROID_LOG_INFO, "VCSVulkan",
+        "GPU: %s (%s, vendor %04x device %08x) Vulkan %u.%u.%u driver %08x; SoC %s %s (%s)",
+        s.properties.deviceName, vendor_name(s.properties.vendorID), s.properties.vendorID,
+        s.properties.deviceID, VK_API_VERSION_MAJOR(s.properties.apiVersion),
+        VK_API_VERSION_MINOR(s.properties.apiVersion), VK_API_VERSION_PATCH(s.properties.apiVersion),
+        s.properties.driverVersion, system_property("ro.soc.manufacturer").c_str(),
+        system_property("ro.soc.model").c_str(), system_property("ro.hardware").c_str());
+    if (vcs_configuration().rendering.backend == RenderingBackend::Auto) {
+        if (const char *denial = auto_mode_denial(s.properties)) {
+            error = std::string("Auto backend avoids the ") + denial + " (" +
+                    s.properties.deviceName + ")";
+            return false;
+        }
+    }
+    clamp_targets_to_limits(s);
+    {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(s.physical, &memory);
+        VkDeviceSize device_local = 0u;
+        for (std::uint32_t heap = 0u; heap < memory.memoryHeapCount; ++heap)
+            if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u)
+                device_local = std::max(device_local, memory.memoryHeaps[heap].size);
+        // A quarter of the GPU heap. Phones share it with the whole system; the
+        // configured 256 MB is fine on 8 GB parts and pushes 3-4 GB ones into
+        // the low-memory killer.
+        if (device_local != 0u) s.texture_budget_bytes = device_local / 4u;
+    }
+    s.upload_alignment = std::max<VkDeviceSize>(16u,
+        s.properties.limits.optimalBufferCopyOffsetAlignment);
+    std::uint32_t device_extension_count = 0u;
+    vkEnumerateDeviceExtensionProperties(s.physical, nullptr, &device_extension_count, nullptr);
+    std::vector<VkExtensionProperties> device_extensions(device_extension_count);
+    vkEnumerateDeviceExtensionProperties(s.physical, nullptr, &device_extension_count,
+                                         device_extensions.data());
+    s.swapchain_extension = s.surface_extensions &&
+        has_extension(device_extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    std::vector<const char *> enabled_device_extensions;
+    if (s.swapchain_extension) enabled_device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue.queueFamilyIndex = s.queue_family;
@@ -801,6 +1081,8 @@ bool create_backend(VulkanPreview &s, std::string &error) {
     VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device.queueCreateInfoCount = 1u;
     device.pQueueCreateInfos = &queue;
+    device.enabledExtensionCount = static_cast<std::uint32_t>(enabled_device_extensions.size());
+    device.ppEnabledExtensionNames = enabled_device_extensions.data();
     if (vkCreateDevice(s.physical, &device, nullptr, &s.device) != VK_SUCCESS) {
         error = "vkCreateDevice failed";
         return false;
@@ -821,6 +1103,12 @@ bool create_backend(VulkanPreview &s, std::string &error) {
         error = "vkAllocateCommandBuffers failed";
         return false;
     }
+    {
+        const auto &source = vcs_configuration().source_path;
+        if (!source.empty())
+            s.pipeline_cache_path = source.parent_path() / "vulkan_pipeline_cache.bin";
+        load_pipeline_cache(s);
+    }
     VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(s.device, &fence, nullptr, &s.fence) != VK_SUCCESS ||
         !create_color_image(s, s.color, s.color_memory, s.color_view, 0u,
@@ -834,9 +1122,20 @@ bool create_backend(VulkanPreview &s, std::string &error) {
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, s.transforms_gpu) ||
         !create_transform_set(s) ||
         !create_buffer(s, static_cast<VkDeviceSize>(s.display_width) * s.display_height * 4u,
-                       VK_BUFFER_USAGE_TRANSFER_DST_BIT, s.readback)) {
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT, s.readback, true, &s.readback_coherent)) {
         error = "Vulkan preview resource creation failed";
         return false;
+    }
+    save_pipeline_cache(s);
+    // Staging arena: 16 MB per half covers a busy city frame's new textures;
+    // anything past it falls back to a buffer of its own.
+    s.upload_arena_size = 16u * 1024u * 1024u;
+    for (Buffer &arena : s.upload_arena) {
+        if (!create_buffer(s, s.upload_arena_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, arena)) {
+            for (Buffer &created : s.upload_arena) destroy_buffer(s, created);
+            s.upload_arena_size = 0u;
+            break;
+        }
     }
     s.frame_rgba.resize(static_cast<std::size_t>(s.display_width) * s.display_height * 4u);
     return true;
@@ -909,10 +1208,23 @@ bool create_texture(VulkanPreview &s, std::uint32_t width, std::uint32_t height,
     view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     view.subresourceRange.levelCount = 1u;
     view.subresourceRange.layerCount = 1u;
-    if (vkCreateImageView(s.device, &view, nullptr, &texture.view) != VK_SUCCESS ||
-        !create_buffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, texture.staging))
-        return false;
-    std::memcpy(texture.staging.mapped, rgba.data(), static_cast<std::size_t>(bytes));
+    if (vkCreateImageView(s.device, &view, nullptr, &texture.view) != VK_SUCCESS) return false;
+    const VkDeviceSize aligned = (s.upload_offset + s.upload_alignment - 1u) /
+                                 s.upload_alignment * s.upload_alignment;
+    Buffer &arena = s.upload_arena[s.upload_index];
+    if (arena.mapped != nullptr && aligned + bytes <= s.upload_arena_size) {
+        std::memcpy(static_cast<std::byte *>(arena.mapped) + aligned, rgba.data(),
+                    static_cast<std::size_t>(bytes));
+        texture.staging_source = arena.handle;
+        texture.staging_offset = aligned;
+        s.upload_offset = aligned + bytes;
+    } else {
+        if (!create_buffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, texture.staging))
+            return false;
+        std::memcpy(texture.staging.mapped, rgba.data(), static_cast<std::size_t>(bytes));
+        texture.staging_source = texture.staging.handle;
+        texture.staging_offset = 0u;
+    }
     VkDescriptorSetAllocateInfo descriptor{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     descriptor.descriptorPool = s.descriptor_pool;
     descriptor.descriptorSetCount = 1u;
@@ -949,10 +1261,11 @@ void record_texture_uploads(VulkanPreview &s) {
         vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &before);
         VkBufferImageCopy copy{};
+        copy.bufferOffset = texture.staging_offset;
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy.imageSubresource.layerCount = 1u;
         copy.imageExtent = {texture.width, texture.height, 1u};
-        vkCmdCopyBufferToImage(s.command, texture.staging.handle, texture.image,
+        vkCmdCopyBufferToImage(s.command, texture.staging_source, texture.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
         VkImageMemoryBarrier after = before;
         after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -977,8 +1290,8 @@ bool initialize_ge_gpu_backend(std::string &error) {
     const char *preview = std::getenv("PSPRECOMP_ANDROID_VULKAN_PREVIEW");
     const bool preview_enabled =
         (preview != nullptr && *preview != '\0' && *preview != '0') ||
-        vcs_configuration().rendering.backend == RenderingBackend::VulkanPreview ||
-        vcs_configuration().rendering.backend == RenderingBackend::Vulkan;
+        (vcs_configuration().rendering.backend != RenderingBackend::Software &&
+         vcs_configuration().rendering.backend != RenderingBackend::DirectX12);
     if (!preview_enabled) {
         s.report.message = "Software GE active; Vulkan preview disabled";
         error.clear();
@@ -1019,7 +1332,20 @@ bool initialize_ge_gpu_backend(std::string &error) {
         return true;
     }
     s.enabled = true;
-    s.authoritative = vcs_configuration().rendering.backend == RenderingBackend::Vulkan;
+    // Vulkan, or Auto having settled on it. VulkanPreview stays a preview.
+    s.authoritative = vcs_configuration().rendering.backend != RenderingBackend::VulkanPreview;
+    if (s.authoritative && s.swapchain_extension && direct_present_requested()) {
+        s.direct_present = true;
+        if (!ensure_swapchain(s) || s.swapchain == VK_NULL_HANDLE) {
+            // Never managed a swapchain on this window: keep the readback
+            // path, which only needs the CPU to reach the window.
+            vkDeviceWaitIdle(s.device);
+            destroy_presentation(s);
+            s.direct_present = false;
+        }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "VCSVulkan", "presentation: %s",
+        s.direct_present ? "direct (swapchain)" : "readback to the CPU window");
     s.report.requested = GeGpuBackendKind::Vulkan;
     s.report.active = GeGpuBackendKind::Vulkan;
     s.report.loader_opened = true;
@@ -1051,8 +1377,7 @@ bool initialize_ge_gpu_backend(std::string &error) {
     s.report.message = s.authoritative
         ? "Vulkan GE active: displayed framebuffer is rasterized on GPU"
         : "Vulkan GE preview: color, RGBA textures, alpha and D16 depth";
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(s.physical, &properties);
+    const VkPhysicalDeviceProperties &properties = s.properties;
     __android_log_print(ANDROID_LOG_INFO, "VCSVulkan",
         "%s initialized on %s: %zu pipelines, display %ux%u, world %ux%u",
         s.authoritative ? "Renderer" : "Preview", properties.deviceName,
@@ -1086,7 +1411,7 @@ bool ge_gpu_backend_stage_vertices(const GeGpuDrawDescriptor &,
                                    std::span<const GeGpuVertex>) noexcept { return false; }
 bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &draw) noexcept {
     auto &s = state();
-    if (ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return false;
+    if (vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return false;
     if (!s.enabled || !draw.texture_enabled || draw.texture_width == 0u ||
         draw.texture_height == 0u || draw.texture_format > 10u) return false;
     ++s.report.texture_decode_requests;
@@ -1111,7 +1436,7 @@ void ge_gpu_backend_prepare_texture_keys(GeGpuDrawDescriptor &draw) noexcept {
 }
 bool ge_gpu_backend_texture_signature_needed(const GeGpuDrawDescriptor &draw) noexcept {
     auto &s = state();
-    if (ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return false;
+    if (vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return false;
     if (!s.enabled || !draw.texture_enabled || draw.texture_width == 0u ||
         draw.texture_height == 0u) return false;
     const auto found = s.textures.find(texture_key(draw));
@@ -1154,7 +1479,7 @@ void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &, float, floa
 bool ge_gpu_backend_adopt_shared_texture(const GeGpuDrawDescriptor &) noexcept { return false; }
 bool ge_gpu_backend_texture_available(const GeGpuDrawDescriptor &draw) noexcept {
     auto &s = state();
-    if (ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return true;
+    if (vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw)) return true;
     if (!s.enabled || !draw.texture_enabled) return false;
     const auto found = s.textures.find(texture_key(draw));
     return found != s.textures.end() && found->second.image != VK_NULL_HANDLE;
@@ -1163,14 +1488,14 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw,
                                            std::uint32_t width, std::uint32_t height,
                                            std::span<const std::byte> rgba) noexcept {
     try {
-        return ge_gpu_backend_upload_decoded_texture_chain_packed(
+        return vk_impl::ge_gpu_backend_upload_decoded_texture_chain_packed(
             draw, width, height, 1u, {rgba.begin(), rgba.end()});
     } catch (...) { return false; }
 }
 bool ge_gpu_backend_upload_decoded_texture_chain(const GeGpuDrawDescriptor &draw,
                                                  std::span<const GeGpuDecodedMipLevel> levels) noexcept {
     if (levels.empty()) return false;
-    return ge_gpu_backend_upload_decoded_texture(draw, levels.front().width,
+    return vk_impl::ge_gpu_backend_upload_decoded_texture(draw, levels.front().width,
                                                  levels.front().height, levels.front().rgba8);
 }
 void wait_in_flight(VulkanPreview &s);  // defined with the frame submission below
@@ -1187,8 +1512,8 @@ bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescripto
     // the city draws more distinct textures than that in ONE frame: nothing
     // could be evicted, uploads were refused, and those draws fell back to
     // flat colour - the radar and HUD blinking in as solid blocks.
-    const std::uint64_t kTextureBudget = static_cast<std::uint64_t>(
-        vcs_configuration().rendering.texture_cache_mb) * 1024ull * 1024ull;
+    const std::uint64_t kTextureBudget = std::min<std::uint64_t>(s.texture_budget_bytes,
+        static_cast<std::uint64_t>(vcs_configuration().rendering.texture_cache_mb) * 1024ull * 1024ull);
     const std::size_t kTextureEntries = std::min<std::size_t>(
         vcs_configuration().rendering.texture_cache_entries, s.texture_capacity);
     const std::uint64_t base_bytes = static_cast<std::uint64_t>(width) * height * 4u;
@@ -1296,7 +1621,7 @@ void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &draw,
             d.world_scissor_y1 = std::max(d.world_scissor_y1, draw.scissor_y1);
             d.world_stride = std::max(d.world_stride, draw.framebuffer_stride);
         }
-        if (draw.texture_enabled && ge_gpu_backend_is_framebuffer_feedback_texture(draw)) {
+        if (draw.texture_enabled && vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw)) {
             d.feedback_texture_width = std::max(d.feedback_texture_width, draw.texture_width);
             d.feedback_texture_height = std::max(d.feedback_texture_height, draw.texture_height);
             for (const GeGpuVertex &v : triangles) {
@@ -1313,7 +1638,7 @@ void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &draw,
     try {
         const auto first = static_cast<std::uint32_t>(s.vertices.size());
         const std::uint64_t key = draw.texture_enabled ? texture_key(draw) : 0u;
-        const bool feedback = ge_gpu_backend_is_framebuffer_feedback_texture(draw);
+        const bool feedback = vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw);
         const bool textured = feedback || (draw.texture_enabled && s.textures.contains(key));
         s.vertices.insert(s.vertices.end(), triangles.begin(), triangles.end());
         if (textured && draw.texture_width != 0u && draw.texture_height != 0u) {
@@ -1405,7 +1730,7 @@ void ge_gpu_backend_accumulate_hardware_triangles(const GeGpuDrawDescriptor &dra
             s.vertices.insert(s.vertices.end(), vertices.begin(), vertices.end());
         }
         const std::uint64_t key = draw.texture_enabled ? texture_key(draw) : 0u;
-        const bool feedback = ge_gpu_backend_is_framebuffer_feedback_texture(draw);
+        const bool feedback = vk_impl::ge_gpu_backend_is_framebuffer_feedback_texture(draw);
         const bool textured = feedback || (draw.texture_enabled && s.textures.contains(key));
         DrawBatch batch{draw, first, static_cast<std::uint32_t>(s.vertices.size() - first),
                         key, textured, feedback};
@@ -1440,6 +1765,322 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept {
     }
     s.display_framebuffer = masked;
 }
+
+
+namespace {
+// --- Direct presentation ---------------------------------------------------
+
+void destroy_swapchain(VulkanPreview &s) {
+    for (VkSemaphore semaphore : s.render_done)
+        if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(s.device, semaphore, nullptr);
+    s.render_done.clear();
+    s.swapchain_images.clear();
+    if (s.swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(s.device, s.swapchain, nullptr);
+    s.swapchain = VK_NULL_HANDLE;
+}
+
+void destroy_presentation(VulkanPreview &s) {
+    if (s.device != VK_NULL_HANDLE) {
+        destroy_swapchain(s);
+        if (s.acquire_semaphore != VK_NULL_HANDLE)
+            vkDestroySemaphore(s.device, s.acquire_semaphore, nullptr);
+        s.acquire_semaphore = VK_NULL_HANDLE;
+        if (s.software_image != VK_NULL_HANDLE) vkDestroyImage(s.device, s.software_image, nullptr);
+        if (s.software_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.software_memory, nullptr);
+        s.software_image = VK_NULL_HANDLE;
+        s.software_memory = VK_NULL_HANDLE;
+        s.software_width = s.software_height = 0u;
+        destroy_buffer(s, s.software_staging);
+        s.software_staging_bytes = 0u;
+    }
+    if (s.surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+    s.surface = VK_NULL_HANDLE;
+    if (s.window != nullptr) ANativeWindow_release(s.window);
+    s.window = nullptr;
+}
+
+bool create_swapchain(VulkanPreview &s) {
+    VkBool32 supported = VK_FALSE;
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(s.physical, s.queue_family, s.surface,
+                                             &supported) != VK_SUCCESS || !supported) {
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan", "queue cannot present to the surface");
+        return false;
+    }
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s.physical, s.surface, &caps) != VK_SUCCESS)
+        return false;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan", "swapchain images cannot be blitted to");
+        return false;
+    }
+    std::uint32_t format_count = 0u;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(s.physical, s.surface, &format_count, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(format_count);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(s.physical, s.surface, &format_count, formats.data());
+    const auto blittable = [&](VkFormat format) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(s.physical, format, &properties);
+        return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0u;
+    };
+    VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    // UNORM: the PSP picture is already in display gamma; an sRGB swapchain
+    // would encode it a second time on the blit.
+    for (VkFormat wanted : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
+                            VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R5G6B5_UNORM_PACK16}) {
+        for (const VkSurfaceFormatKHR &format : formats) {
+            if (format.format == wanted && blittable(wanted)) { chosen = format; break; }
+        }
+        if (chosen.format != VK_FORMAT_UNDEFINED) break;
+    }
+    if (chosen.format == VK_FORMAT_UNDEFINED) {
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan", "no blittable UNORM swapchain format");
+        return false;
+    }
+    VkExtent2D extent{s.display_width, s.display_height};
+    if (caps.maxImageExtent.width != 0u && caps.maxImageExtent.height != 0u) {
+        extent.width = std::clamp(extent.width, std::max(1u, caps.minImageExtent.width),
+                                  caps.maxImageExtent.width);
+        extent.height = std::clamp(extent.height, std::max(1u, caps.minImageExtent.height),
+                                   caps.maxImageExtent.height);
+    }
+    std::uint32_t images = std::max(3u, caps.minImageCount);
+    if (caps.maxImageCount != 0u) images = std::min(images, caps.maxImageCount);
+    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    for (VkCompositeAlphaFlagBitsKHR candidate : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+             VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+             VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+        if ((caps.supportedCompositeAlpha & candidate) != 0u) { alpha = candidate; break; }
+    }
+    VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    info.surface = s.surface;
+    info.minImageCount = images;
+    info.imageFormat = chosen.format;
+    info.imageColorSpace = chosen.colorSpace;
+    info.imageExtent = extent;
+    info.imageArrayLayers = 1u;
+    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    // Identity: the compositor rotates the (landscape) picture, as it did for
+    // the CPU-locked buffer. Rotating here would need its own blit per angle.
+    info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0u
+        ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    info.compositeAlpha = alpha;
+    // FIFO is the one mode every driver has; the game's own limiter paces.
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.clipped = VK_TRUE;
+    if (vkCreateSwapchainKHR(s.device, &info, nullptr, &s.swapchain) != VK_SUCCESS) {
+        s.swapchain = VK_NULL_HANDLE;
+        __android_log_print(ANDROID_LOG_WARN, "VCSVulkan", "vkCreateSwapchainKHR failed");
+        return false;
+    }
+    std::uint32_t image_count = 0u;
+    vkGetSwapchainImagesKHR(s.device, s.swapchain, &image_count, nullptr);
+    s.swapchain_images.resize(image_count);
+    vkGetSwapchainImagesKHR(s.device, s.swapchain, &image_count, s.swapchain_images.data());
+    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    s.render_done.assign(image_count, VK_NULL_HANDLE);
+    for (VkSemaphore &done : s.render_done)
+        if (vkCreateSemaphore(s.device, &semaphore, nullptr, &done) != VK_SUCCESS) {
+            destroy_swapchain(s);
+            return false;
+        }
+    s.swapchain_format = chosen.format;
+    s.swapchain_extent = extent;
+    __android_log_print(ANDROID_LOG_INFO, "VCSVulkan",
+        "swapchain %ux%u format %d, %u images, alpha %d, transform %d (current %d)",
+        extent.width, extent.height, static_cast<int>(chosen.format), image_count,
+        static_cast<int>(alpha), static_cast<int>(info.preTransform),
+        static_cast<int>(caps.currentTransform));
+    return true;
+}
+
+// Rebuilds the surface and swapchain when Java handed over another window, or
+// the last one went out of date. Returns whether there is one to present to.
+bool ensure_swapchain(VulkanPreview &s) {
+    if (s.acquire_semaphore == VK_NULL_HANDLE) {
+        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(s.device, &semaphore, nullptr, &s.acquire_semaphore) != VK_SUCCESS)
+            return false;
+    }
+    const std::uint64_t generation = display_window_surface_generation();
+    if (generation == s.window_generation && !s.swapchain_dirty)
+        return s.swapchain != VK_NULL_HANDLE;
+    vkDeviceWaitIdle(s.device);
+    destroy_swapchain(s);
+    s.swapchain_dirty = false;
+    if (generation != s.window_generation) {
+        if (s.surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+        s.surface = VK_NULL_HANDLE;
+        if (s.window != nullptr) ANativeWindow_release(s.window);
+        s.window = display_window_acquire_surface(s.window_generation);
+        if (s.window == nullptr) return false;
+        VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        info.window = s.window;
+        if (vkCreateAndroidSurfaceKHR(s.instance, &info, nullptr, &s.surface) != VK_SUCCESS) {
+            s.surface = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    if (s.surface == VK_NULL_HANDLE) return false;
+    return create_swapchain(s);
+}
+
+bool acquire_swapchain_image(VulkanPreview &s, std::uint32_t &index) {
+    index = UINT32_MAX;
+    if (!ensure_swapchain(s)) return false;
+    // Bounded: a window going away must not hang the game thread.
+    const VkResult result = vkAcquireNextImageKHR(s.device, s.swapchain, 250'000'000ull,
+                                                  s.acquire_semaphore, VK_NULL_HANDLE, &index);
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) return true;
+    index = UINT32_MAX;
+    if (result != VK_TIMEOUT && result != VK_NOT_READY) s.swapchain_dirty = true;
+    static unsigned logged = 0u;
+    if (logged < 20u) { ++logged; log_error("vkAcquireNextImageKHR", result); }
+    return false;
+}
+
+VkImageBlit full_blit(std::uint32_t width, std::uint32_t height, VkRect2D destination) {
+    VkImageBlit region{};
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = 1u;
+    region.srcOffsets[1] = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1};
+    region.dstSubresource = region.srcSubresource;
+    region.dstOffsets[0] = {destination.offset.x, destination.offset.y, 0};
+    region.dstOffsets[1] = {destination.offset.x + static_cast<std::int32_t>(destination.extent.width),
+                            destination.offset.y + static_cast<std::int32_t>(destination.extent.height), 1};
+    return region;
+}
+
+// Swapchain image: undefined -> transfer destination, optional black clear,
+// the blit from `source` (in TRANSFER_SRC layout), then present layout.
+void record_swapchain_blit(VulkanPreview &s, std::uint32_t index, VkImage source,
+                           const VkImageBlit &region, bool clear_first) {
+    const VkImage target = s.swapchain_images[index];
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = 0u;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = target;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1u;
+    barrier.subresourceRange.layerCount = 1u;
+    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    if (clear_first) {
+        const VkClearColorValue black{};
+        vkCmdClearColorImage(s.command, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1u,
+                             &barrier.subresourceRange);
+        VkImageMemoryBarrier cleared = barrier;
+        cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cleared.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0u, 0u, nullptr, 0u, nullptr, 1u, &cleared);
+    }
+    const bool same_size =
+        region.srcOffsets[1].x - region.srcOffsets[0].x == region.dstOffsets[1].x - region.dstOffsets[0].x &&
+        region.srcOffsets[1].y - region.srcOffsets[0].y == region.dstOffsets[1].y - region.dstOffsets[0].y;
+    vkCmdBlitImage(s.command, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region,
+                   same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    VkImageMemoryBarrier present = barrier;
+    present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    present.dstAccessMask = 0u;
+    present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u, 0u, nullptr, 0u, nullptr,
+                         1u, &present);
+}
+
+// Submits s.command (ended) with s.fence, waiting on the acquired image and
+// presenting it when `index` names one.
+bool submit_and_present(VulkanPreview &s, std::uint32_t index) {
+    VkResult result = vkResetFences(s.device, 1u, &s.fence);
+    if (result != VK_SUCCESS) { log_error("vkResetFences", result); return false; }
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &s.command;
+    if (index != UINT32_MAX) {
+        submit.waitSemaphoreCount = 1u;
+        submit.pWaitSemaphores = &s.acquire_semaphore;
+        submit.pWaitDstStageMask = &wait_stage;
+        submit.signalSemaphoreCount = 1u;
+        submit.pSignalSemaphores = &s.render_done[index];
+    }
+    result = vkQueueSubmit(s.queue, 1u, &submit, s.fence);
+    if (result != VK_SUCCESS) { log_error("vkQueueSubmit", result); return false; }
+    if (index == UINT32_MAX) return true;
+    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    present.waitSemaphoreCount = 1u;
+    present.pWaitSemaphores = &s.render_done[index];
+    present.swapchainCount = 1u;
+    present.pSwapchains = &s.swapchain;
+    present.pImageIndices = &index;
+    result = vkQueuePresentKHR(s.queue, &present);
+    // SUBOPTIMAL is what Android reports while the compositor rotates for us.
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
+        s.swapchain_dirty = true;
+    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+        log_error("vkQueuePresentKHR", result);
+    display_window_note_gpu_present();
+    return true;
+}
+
+// Letterboxes a width x height picture into the swapchain at its own aspect.
+VkRect2D fit_rect(VkExtent2D target, std::uint32_t width, std::uint32_t height) {
+    const double scale = std::min(static_cast<double>(target.width) / width,
+                                  static_cast<double>(target.height) / height);
+    const auto w = static_cast<std::uint32_t>(std::lround(width * scale));
+    const auto h = static_cast<std::uint32_t>(std::lround(height * scale));
+    return {{static_cast<std::int32_t>((target.width - w) / 2u),
+             static_cast<std::int32_t>((target.height - h) / 2u)}, {w, h}};
+}
+
+bool ensure_software_image(VulkanPreview &s, std::uint32_t width, std::uint32_t height) {
+    if (s.software_image != VK_NULL_HANDLE && s.software_width == width &&
+        s.software_height == height) return true;
+    if (s.software_image != VK_NULL_HANDLE) vkDestroyImage(s.device, s.software_image, nullptr);
+    if (s.software_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.software_memory, nullptr);
+    s.software_image = VK_NULL_HANDLE;
+    s.software_memory = VK_NULL_HANDLE;
+    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image.extent = {width, height, 1u};
+    image.mipLevels = 1u;
+    image.arrayLayers = 1u;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(s.device, &image, nullptr, &s.software_image) != VK_SUCCESS) {
+        s.software_image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(s.device, s.software_image, &requirements);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = memory_type(s.physical, requirements.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (allocation.memoryTypeIndex == UINT32_MAX ||
+        vkAllocateMemory(s.device, &allocation, nullptr, &s.software_memory) != VK_SUCCESS ||
+        vkBindImageMemory(s.device, s.software_image, s.software_memory, 0u) != VK_SUCCESS) {
+        vkDestroyImage(s.device, s.software_image, nullptr);
+        if (s.software_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.software_memory, nullptr);
+        s.software_image = VK_NULL_HANDLE;
+        s.software_memory = VK_NULL_HANDLE;
+        return false;
+    }
+    s.software_width = width;
+    s.software_height = height;
+    return true;
+}
+} // namespace
 
 // Frame-time breakdown, logged every 120 vblanks with the extent diagnostics.
 struct FrameTiming {
@@ -1479,6 +2120,12 @@ bool collect_in_flight(VulkanPreview &s) {
         return false;
     }
     const std::uint64_t copy_start = steady_ns();
+    if (!s.readback_coherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = s.readback.memory;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(s.device, 1u, &range);
+    }
     std::memcpy(s.frame_rgba.data(), s.readback.mapped, s.frame_rgba.size());
     g_frame_timing.copy_ns += steady_ns() - copy_start;
     ++s.report.game_frames;
@@ -1495,8 +2142,11 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     // The previous frame has had a whole vblank of emulation to finish on the
     // GPU; collect it now, then submit this one without waiting for it.
     const bool frame_ready = s.enabled && collect_in_flight(s);
+    s.presented_this_submit = false;
     (void)submit_color_frame(vblank);
-    return frame_ready;
+    // Presenting directly, this frame went to the swapchain as it was
+    // submitted; there is no readback to wait for.
+    return s.direct_present ? s.presented_this_submit : frame_ready;
 }
 
 bool submit_color_frame(std::uint64_t vblank) noexcept {
@@ -1846,7 +2496,17 @@ bool submit_color_frame(std::uint64_t vblank) noexcept {
     if (presents) {
     pass.framebuffer = s.framebuffer;
     pass.renderArea = {{0, 0}, {s.display_width, s.display_height}};
+    // Keep the previous picture when drawing into the same surface again
+    // (speed blur); a menu alternating between two surfaces starts clean.
+    static const bool persistent_display = [] {
+        const char *value = std::getenv("PSPRECOMP_VULKAN_CLEAR_DISPLAY");
+        return value == nullptr || *value == '\0' || *value == '0';
+    }();
+    pass.renderPass = persistent_display && s.last_display_target == s.display_framebuffer &&
+        s.display_framebuffer != 0u ? s.display_load_pass : s.render_pass;
+    s.last_display_target = s.display_framebuffer;
     vkCmdBeginRenderPass(s.command, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    pass.renderPass = s.render_pass;
     record_batches(display_batches, kWidth, kHeight, s.display_width, s.display_height);
     vkCmdEndRenderPass(s.command);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1862,29 +2522,99 @@ bool submit_color_frame(std::uint64_t vblank) noexcept {
     barrier.subresourceRange.layerCount = 1u;
     vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
-    VkBufferImageCopy copy{};
-    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.imageSubresource.layerCount = 1u;
-    copy.imageExtent = {s.display_width, s.display_height, 1u};
-    vkCmdCopyImageToBuffer(s.command, s.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           s.readback.handle, 1u, &copy);
+    if (!s.direct_present) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy.imageSubresource.layerCount = 1u;
+        copy.imageExtent = {s.display_width, s.display_height, 1u};
+        vkCmdCopyImageToBuffer(s.command, s.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               s.readback.handle, 1u, &copy);
     }
+    }
+    // Direct presentation: the display image is blitted into the swapchain.
+    std::uint32_t swapchain_index = UINT32_MAX;
+    if (presents && s.direct_present && acquire_swapchain_image(s, swapchain_index)) {
+        const VkImageBlit region = full_blit(s.display_width, s.display_height,
+                                             VkRect2D{{0, 0}, s.swapchain_extent});
+        record_swapchain_blit(s, swapchain_index, s.color, region, false);
+    }
+    // The staged texture pixels belong to this submission; the next uploads
+    // go to the other half of the arena.
+    s.upload_index ^= 1u;
+    s.upload_offset = 0u;
     result = vkEndCommandBuffer(s.command);
     if (result != VK_SUCCESS) { log_error("vkEndCommandBuffer", result); return false; }
-    result = vkResetFences(s.device, 1u, &s.fence);
-    if (result != VK_SUCCESS) { log_error("vkResetFences", result); return false; }
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1u;
-    submit.pCommandBuffers = &s.command;
-    result = vkQueueSubmit(s.queue, 1u, &submit, s.fence);
-    if (result != VK_SUCCESS) { log_error("vkQueueSubmit", result); return false; }
+    if (!submit_and_present(s, swapchain_index)) return false;
+    s.presented_this_submit = swapchain_index != UINT32_MAX;
     s.frame_in_flight = true;
-    s.in_flight_presents = presents;
+    s.in_flight_presents = presents && !s.direct_present;
     s.fence_waited = false;
     s.in_flight_vblank = vblank;
     // VulkanPreview is an explicit visual-inspection mode. The software GE is
     // still updating PSP memory, so a failed or missing GPU frame can fall
     // back to that reference image without losing game state.
+    return true;
+}
+
+
+bool ge_gpu_backend_present_software_rgba(std::span<const std::byte> rgba,
+                                          std::uint32_t width, std::uint32_t height) noexcept {
+    VulkanPreview &s = state();
+    if (!s.enabled || !s.direct_present || width == 0u || height == 0u ||
+        rgba.size() < static_cast<std::size_t>(width) * height * 4u) return false;
+    // The main command buffer is reused: collect whatever is in flight first.
+    (void)collect_in_flight(s);
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * 4u;
+    if (s.software_staging_bytes < bytes) {
+        destroy_buffer(s, s.software_staging);
+        s.software_staging_bytes = 0u;
+        if (!create_buffer(s, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, s.software_staging))
+            return false;
+        s.software_staging_bytes = bytes;
+    }
+    if (!ensure_software_image(s, width, height)) return false;
+    std::memcpy(s.software_staging.mapped, rgba.data(), static_cast<std::size_t>(bytes));
+    std::uint32_t index = UINT32_MAX;
+    if (!acquire_swapchain_image(s, index)) return false;
+    if (vkResetCommandPool(s.device, s.command_pool, 0u) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(s.command, &begin) != VK_SUCCESS) return false;
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = s.software_image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1u;
+    barrier.subresourceRange.layerCount = 1u;
+    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1u;
+    copy.imageExtent = {width, height, 1u};
+    vkCmdCopyBufferToImage(s.command, s.software_staging.handle, s.software_image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    const bool letterbox = display_window_aspect_locked();
+    const VkRect2D destination = letterbox
+        ? fit_rect(s.swapchain_extent, width, height)
+        : VkRect2D{{0, 0}, s.swapchain_extent};
+    record_swapchain_blit(s, index, s.software_image, full_blit(width, height, destination),
+                          letterbox);
+    if (vkEndCommandBuffer(s.command) != VK_SUCCESS) return false;
+    if (!submit_and_present(s, index)) return false;
+    s.frame_in_flight = true;
+    s.in_flight_presents = false;
+    s.fence_waited = false;
     return true;
 }
 
@@ -1894,7 +2624,10 @@ bool ge_gpu_backend_copy_game_frame_rgba(std::span<std::byte> destination) noexc
     std::memcpy(destination.data(), frame.data(), frame.size());
     return true;
 }
-bool ge_gpu_backend_presents_directly() noexcept { return false; }
+bool ge_gpu_backend_presents_directly() noexcept {
+    const VulkanPreview &s = state();
+    return s.enabled && s.direct_present;
+}
 std::uint32_t ge_gpu_backend_owned_framebuffer() noexcept {
     const auto &s = state();
     return s.enabled && s.authoritative && !s.software_menu_active
@@ -1910,13 +2643,5 @@ void ge_gpu_backend_mark_window_presented() noexcept {
     state().report.gpu_frame_presented_to_window = true;
 }
 GeGpuBackendReport ge_gpu_backend_report() { return state().report; }
-const char *ge_gpu_backend_name(GeGpuBackendKind kind) noexcept {
-    switch (kind) {
-    case GeGpuBackendKind::Software: return "software";
-    case GeGpuBackendKind::DirectX12: return "directx12";
-    case GeGpuBackendKind::Vulkan: return "vulkan";
-    }
-    return "unknown";
-}
-
+} // namespace vk_impl
 } // namespace vcs

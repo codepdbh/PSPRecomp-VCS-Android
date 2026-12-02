@@ -41,6 +41,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     static { System.loadLibrary("vcs_android"); }
     private static native String nativeStatus();
     private static native void nativeSetSurface(Surface surface);
+    private static native String nativeActiveRenderer();
     private static native void nativeSetDisplaySize(int width, int height);
     private static native void nativeSetInput(int buttons, int analogX, int analogY,
                                               boolean accelerate, boolean brake);
@@ -513,7 +514,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void showSettingsDialog() {
         controls.releaseAll();
         String[] items = {"Guardado de estado…", "Resolución interna…", "Velocidad (FPS)…",
-                          "Sensibilidad de cámara…", "Editar posición de controles", "Restablecer controles"};
+                          "Sensibilidad de cámara…", "Editar posición de controles", "Restablecer controles",
+                          "Renderizador (Vulkan / OpenGL ES)…"};
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Ajustes")
             .setItems(items, (dialog, which) -> {
@@ -522,7 +524,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 else if (which == 2) showFrameRateDialog();
                 else if (which == 3) showCameraSensitivityDialog();
                 else if (which == 4) controls.setEditMode(true);
-                else controls.resetLayout();
+                else if (which == 5) controls.resetLayout();
+                else showRendererDialog();
             })
             .setNegativeButton("Cerrar", null)
             .setOnDismissListener(d -> hideSystemBars())
@@ -680,10 +683,50 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             .show();
     }
 
+    /**
+     * The GPU API. Auto tries Vulkan and falls back to OpenGL ES (and goes to
+     * OpenGL ES directly on drivers known to misbehave under Vulkan: older
+     * PowerVR and Mali); either one falls back to the other if it fails.
+     */
+    private void showRendererDialog() {
+        controls.releaseAll();
+        final String[] values = {"Auto", "Vulkan", "OpenGLES", "Software"};
+        String[] labels = {"Automático (recomendado)",
+                           "Vulkan — Adreno, Mali-G recientes, Xclipse (Exynos)",
+                           "OpenGL ES 3 — PowerVR, Mali antiguos, MediaTek/Unisoc de gama baja",
+                           "Software — solo CPU, muy lento (diagnóstico)"};
+        String configured = readConfigValue("Rendering", "backend");
+        int current = 0;
+        if (configured != null) {
+            String value = configured.toLowerCase(Locale.ROOT);
+            if (value.equals("vulkan")) current = 1;
+            else if (value.startsWith("opengl") || value.startsWith("gl") || value.equals("gles")) current = 2;
+            else if (value.equals("software") || value.equals("cpu")) current = 3;
+        }
+        final int selected = current;
+        String active = nativeActiveRenderer();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(active == null || active.isEmpty() ? "Renderizador" : "Renderizador — activo: " + active)
+            .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                dialog.dismiss();
+                if (which == selected) return;
+                if (!writeConfigKeys("Rendering", new String[]{"Backend"},
+                        new String[]{values[which]}, "renderingbackend")) {
+                    statusView.setVisibility(View.VISIBLE);
+                    statusView.setText("No se pudo guardar el renderizador.");
+                    return;
+                }
+                confirmRestart();
+            })
+            .setNegativeButton("Cancelar", null)
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
+    }
+
     private void confirmRestart() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Reiniciar para aplicar")
-            .setMessage("La nueva resolución se aplica al reiniciar el juego. "
+            .setMessage("El cambio se aplica al reiniciar el juego. "
                 + "Se pierde lo que no hayas guardado.")
             .setPositiveButton("Reiniciar ahora", (d, w) -> restartApp())
             .setNegativeButton("Más tarde", null)
@@ -802,7 +845,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (!sawSection) {
             out.add("[" + section + "]");
-            if (section.equals("Rendering")) out.add("Backend=Vulkan");
+            if (section.equals("Rendering")) out.add("Backend=Auto");
             out.addAll(ours);
         }
         try {

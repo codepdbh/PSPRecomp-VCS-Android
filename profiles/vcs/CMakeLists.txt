@@ -181,7 +181,9 @@ if(ANDROID)
         host/vcs_runtime_log.cpp
         host/vcs_hdr_post_dx12_stub.cpp
         host/ge_renderer.cpp
+        host/ge_gpu_backend_android.cpp
         host/ge_gpu_backend_vulkan.cpp
+        host/ge_gpu_backend_gles.cpp
         host/display_window_android.cpp
         host/audio_output_android.cpp
         host/vcs_media_decoder_android.cpp
@@ -215,7 +217,7 @@ if(ANDROID)
     target_link_libraries(vcs_at3_standalone PRIVATE log)
     set_target_properties(vcs_at3_standalone PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(vcs_guest_core PRIVATE psprecomp_core vcs_at3_standalone ${CMAKE_DL_LIBS}
-                          android log aaudio vulkan)
+                          android log aaudio vulkan EGL GLESv3)
     set_target_properties(vcs_guest_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
     return()
 endif()
