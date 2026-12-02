@@ -1034,8 +1034,10 @@ std::uint32_t next_mpeg_stream_id{1u};
 std::array<AudioChannelState, 9> audio_channels{};
 std::uint64_t virtual_time_us{};
 
-constexpr std::uint32_t kGuestFrameLimiterBranch = 0x08A070C8u;
-constexpr std::uint32_t kGuestFrameLimiterContinue = 0x08A070D0u;
+// ULUS10160; the ULES00502 twins sit 0x394 further on, with the same
+// instructions and the same $gp offset (tools/map_region_addresses.py).
+constexpr std::uint32_t kGuestFrameLimiterBranch = kRegionEu ? 0x08A0745Cu : 0x08A070C8u;
+constexpr std::uint32_t kGuestFrameLimiterContinue = kRegionEu ? 0x08A07464u : 0x08A070D0u;
 constexpr std::int32_t kGuestFrameCounterGpOffset = -8852;
 
 // LCS has the same wait loop ("while fewer than 2 vblanks since the last
@@ -6550,13 +6552,15 @@ std::uint32_t psp_language_for_disc(psprecomp::Runtime &rt) {
 
 void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     // Native leaves and the frame-limiter patch sit at VCS addresses.
-    if (kVcsUsaCode) install_native_fast_paths(runtime);
+    // The two native leaves (0x088B1554 collision, 0x088B1780 VFPU) sit at the
+    // same addresses, instruction for instruction, in ULES00502.
+    if (!kTitleLcs) install_native_fast_paths(runtime);
     if (configured_game_frame_rate() > 30u) {
         if (kTitleLcs)
             runtime.register_function(lcs_frame_limiter_branch(),
                                       &lcs_unlocked_frame_limiter_patch,
                                       "lcs_unlocked_frame_limiter");
-        else if (kVcsUsaCode)
+        else
             runtime.register_function(kGuestFrameLimiterBranch,
                                       &unlocked_frame_limiter_patch,
                                       "vcs_unlocked_frame_limiter");

@@ -4885,8 +4885,10 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         // it in horizontally like the rest of the HUD. Gameplay frames only:
         // menus share this target and have their own bottom-left items.
         // Depth-tested draws included: the frame and markers of the radar are.
-        // The coordinates are VCS's HUD layout; LCS keeps its radar where it is.
-        if (kVcsUsaCode && hud.gameplay_world && !setup.clear_mode) {
+        // LCS draws its radar in the same place (measured on device: the disc
+        // spans y ~229..308 of the world target), and the European executables
+        // share the HUD layout, so every title moves it.
+        if (hud.gameplay_world && !setup.clear_mode) {
             float min_y = vertices.front().y;
             for (const Vertex &vertex : vertices) min_y = std::min(min_y, vertex.y);
             // The map tiles overhang the radar and are cut to it by the
