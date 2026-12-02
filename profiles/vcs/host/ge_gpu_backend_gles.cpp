@@ -1198,6 +1198,9 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept {
 bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     GlesState &s = state();
     s.presented_this_frame = false;
+    // The texture cache's clock: advanced every vblank, presented or not, so
+    // textures from frames that drew nothing new can still be evicted.
+    ++s.report.game_frames;
     if (!s.enabled || s.batches.empty()) {
         s.frame_has_scene = false;
         return false;
@@ -1270,7 +1273,6 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         end_pass();
         s.presented_this_frame = present_framebuffer(s, s.display_fbo, s.display_width,
                                                      s.display_height, false);
-        ++s.report.game_frames;
         s.report.game_frame_vblank = vblank;
     }
     // Draw calls into the world target only (LCS) still need submitting now.

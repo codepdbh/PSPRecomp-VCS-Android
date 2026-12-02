@@ -2144,6 +2144,13 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     const bool frame_ready = s.enabled && collect_in_flight(s);
     s.presented_this_submit = false;
     (void)submit_color_frame(vblank);
+    // The texture cache ages entries by this counter (an entry checked in the
+    // current frame cannot be evicted). The readback path advances it as it
+    // collects each frame; presenting directly there is nothing to collect,
+    // so without this it stood still, every texture stayed "in use", the
+    // cache filled up and new textures were refused -- the missing
+    // (black or flat) surfaces after a while of play.
+    if (s.direct_present) ++s.report.game_frames;
     // Presenting directly, this frame went to the swapchain as it was
     // submitted; there is no readback to wait for.
     return s.direct_present ? s.presented_this_submit : frame_ready;

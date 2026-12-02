@@ -4069,6 +4069,9 @@ void log_deferred_io_release(psprecomp::Runtime &rt, const char *kind, std::uint
             << psprecomp::hex32(rt.memory().load32(kWorldStreamManager + kWorldStreamActiveOffset));
     }
     vcs::runtime_log_line(out.str());
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "VCSStream", "%s", out.str().c_str());
+#endif
     if (std::getenv("PSPRECOMP_UMD_STREAM_DIAG") != nullptr ||
         std::getenv("PSPRECOMP_SCHED_DIAG") != nullptr) {
         std::cerr << "[io-handoff] " << out.str() << "\n";
