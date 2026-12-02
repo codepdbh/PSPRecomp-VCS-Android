@@ -1670,7 +1670,7 @@ L_08BA21E0:
     jump_target = 0u;
     ctx.gpr[4] = (ctx.hi);
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08BA21F0:
@@ -1684,7 +1684,7 @@ L_08BA21F8:
     jump_target = 0u;
     rt.unsupported(0x08BA21FCu, 0x40400000u, "unknown not lowered yet"); return;
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08BA21FC:

@@ -16,3 +16,8 @@ language launcher lists the languages present on the disc.
    `memstick/PSP/SYSTEM/DUMP/ULES00502_EBOOT.BIN`.
 2. `vcs_recomp ULES00502_EBOOT.BIN --auto profiles/vcs_eu/generated 0x08804000 0x4000 --generic`
 3. `python profiles/vcs_eu/tools/apply_input_hooks.py` (input hooks: second-stick camera, gun aim, vehicle accelerator).
+4. Match the American corpus's dispatch budget: every
+   `if (++local_transfers < 2048u)` becomes `< 256u`. The current generator
+   emits 2048; profiles/vcs/generated was tuned and tested with 256, and at
+   2048 the streaming threads got fewer turns (models and full-detail
+   textures arrived late).

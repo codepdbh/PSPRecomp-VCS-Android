@@ -1550,7 +1550,7 @@ L_08B8AFDC:
     jump_target = 0u;
     rt.unsupported(0x08B8AFE0u, 0x000003E8u, "special? not lowered yet"); return;
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08B8AFF8:
@@ -1568,14 +1568,14 @@ L_08B8B04C:
     jump_target = 0u;
     rt.unsupported(0x08B8B054u, 0x000003E8u, "special? not lowered yet"); return;
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08B8B1D4:
     jump_target = 0u;
     rt.unsupported(0x08B8B1D8u, 0x000003E8u, "special? not lowered yet"); return;
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08B8B1E0:
@@ -1650,7 +1650,7 @@ L_08B8B918:
     jump_target = 0u;
     (void)(static_cast<std::uint32_t>(static_cast<std::int32_t>(0u) >> 0u));
     local_pc = jump_target;
-    if (++local_transfers < 2048u) { entry_id = 0u; goto LOCAL_DISPATCH; }
+    if (++local_transfers < 256u) { entry_id = 0u; goto LOCAL_DISPATCH; }
     ctx.pc = jump_target;
     return;
 L_08B8B92C:
