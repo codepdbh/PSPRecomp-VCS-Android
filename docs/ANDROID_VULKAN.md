@@ -55,3 +55,43 @@ del juego por segundo ni valida la imagen.
 Los shaders fuente están en `profiles/vcs/shaders/vulkan/`. El script
 `profiles/vcs/tools/embed_vulkan_shaders.py` integra sus binarios SPIR-V en
 `profiles/vcs/host/ge_gpu_vulkan_shaders.hpp`.
+
+## GPU backends and vendor portability (0.4.0)
+
+`Rendering.Backend` accepts `Auto` (Android default), `Vulkan`, `OpenGLES` and
+`Software`. `host/ge_gpu_backend_android.cpp` implements the public
+`ge_gpu_backend_*` API and forwards to `vk_impl` (`ge_gpu_backend_vulkan.cpp`)
+or `gles_impl` (`ge_gpu_backend_gles.cpp`), both declared through
+`host/ge_gpu_backend_api.inc`. Whichever is requested is tried first and the
+other is the fallback; the software GE is the last resort. `Auto` behaves like
+`Vulkan` except that it skips Vulkan on PowerVR Rogue GE8xxx/GX6, Mali Midgard
+(`Mali-T`) and Vulkan 1.0 drivers.
+
+Vulkan:
+
+- Presents directly through a `VkSwapchainKHR` on the app window (FIFO,
+  identity transform, first supported composite alpha, UNORM format with
+  `BLIT_DST`). The display target is blitted into the swapchain image; the old
+  readback path stays as the fallback when no swapchain can be created
+  (`PSPRECOMP_ANDROID_DIRECT_PRESENT=0` forces it).
+- Software frames (movies, screens the GPU stopped drawing) go through
+  `ge_gpu_backend_present_software_rgba`: once a GPU API owns the window,
+  `ANativeWindow_lock` would fail.
+- The surface is rebuilt when Java hands over another `Surface`
+  (`display_window_surface_generation`) or the swapchain goes out of date.
+- `vulkan_pipeline_cache.bin` next to `VCSNative.ini`, validated against the
+  device's vendor/device id and cache UUID before use.
+- Readback in host-cached memory when available; texture staging in a two-half
+  16 MB arena instead of one buffer and allocation per texture.
+- Render targets clamped to `maxImageDimension2D`/`maxFramebuffer*`; the
+  texture budget is capped at a quarter of the device-local heap.
+- The display pass loads the previous image when drawing into the same PSP
+  surface again (speed blur); `PSPRECOMP_VULKAN_CLEAR_DISPLAY=1` restores the
+  clear.
+
+OpenGL ES 3.0: same batching and PSP state mapping, GLSL ES 3.00 with `highp`,
+hardware-transform constants as uniforms (no vertex-stage SSBOs, which many
+Mali/PowerVR drivers lack), depth invalidated after every pass, vertex buffer
+orphaned per frame, and an EGL window surface presented with a flipped
+`glBlitFramebuffer`. Targets store the PSP's top row at row 0, so only the
+final blit flips.
