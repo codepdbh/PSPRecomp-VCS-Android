@@ -47,6 +47,12 @@ struct DisplayConfiguration {
     // The native PSP output remains the default so framebuffer hashes and
     // visual regressions are directly comparable with earlier stages.
     bool enabled{true};
+    // The PSP system language the game is told (sceUtilityGetSystemParamInt),
+    // as a PSP language id: 0 Japanese, 1 English, 2 French, 3 Spanish,
+    // 4 German, 5 Italian, 6 Dutch, 7 Portuguese, 8 Russian. -1 is "Auto":
+    // the European executables follow the phone's language, the American
+    // ones (English text only) stay in English.
+    std::int32_t language{-1};
 #if defined(__ANDROID__)
     // The phone's own panel: what widescreen "auto" measures the aspect from.
     DisplayResolutionMode resolution_mode{DisplayResolutionMode::Desktop};
@@ -167,6 +173,10 @@ struct RenderingConfiguration {
 // platforms where it cannot be queried from here (Android reports it from the
 // surface it is given). Zero until known.
 void set_host_display_size(std::uint32_t width, std::uint32_t height) noexcept;
+// The host's language as an ISO 639-1 code ("es", "en"...), for Language=Auto.
+void set_host_system_language(const std::string &iso_code);
+// The PSP language id the game should see, resolved from Display.Language.
+[[nodiscard]] std::uint32_t resolved_psp_language(bool european_executable);
 
 [[nodiscard]] InternalResolutionDimensions resolve_internal_resolution(
     const RenderingConfiguration &configuration) noexcept;

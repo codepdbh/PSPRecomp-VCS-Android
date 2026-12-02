@@ -166,38 +166,6 @@ set(VCS_HOST_SOURCES
 # while the Android window, media and renderer adapters are brought up. The
 # normal desktop target below remains unchanged.
 if(ANDROID)
-    add_library(vcs_guest_core STATIC
-        host/vcs_profile.cpp
-        host/vcs_native_fast_paths.cpp
-        host/framebuffer_capture.cpp
-        host/vcs_config.cpp
-        host/vcs_bootstrap_paths.cpp
-        host/vcs_camera_input.cpp
-        host/vcs_vehicle_input.cpp
-        host/vcs_fps_overlay.cpp
-        host/vcs_project2dfx.cpp
-        host/vcs_project2dfx_lights.cpp
-        host/vcs_draw_distance_patch.cpp
-        host/vcs_runtime_log.cpp
-        host/vcs_hdr_post_dx12_stub.cpp
-        host/ge_renderer.cpp
-        host/ge_gpu_backend_android.cpp
-        host/ge_gpu_backend_vulkan.cpp
-        host/ge_gpu_backend_gles.cpp
-        host/display_window_android.cpp
-        host/audio_output_android.cpp
-        host/vcs_media_decoder_android.cpp
-        ${VCS_GENERATED}
-    )
-    target_include_directories(vcs_guest_core PRIVATE
-        "${VCS_PROFILE_DIR}/host"
-        "${VCS_GENERATED_DIR}"
-        "${VCS_PROFILE_DIR}/third_party/ffmpeg/include"
-        "${VCS_PROFILE_DIR}/third_party/at3_standalone"
-    )
-    if(PSPRECOMP_GUEST_TITLE STREQUAL "lcs")
-        target_compile_definitions(vcs_guest_core PRIVATE PSPRECOMP_TITLE_LCS=1)
-    endif()
     # ATRAC3/ATRAC3+ decoding for the media HLE (vcs_media_decoder_android.cpp):
     # PPSSPP's standalone extraction of FFmpeg's decoders, LGPL 2.1+. The
     # desktop build gets the same codecs from its FFmpeg libraries instead.
@@ -216,9 +184,66 @@ if(ANDROID)
     target_compile_options(vcs_at3_standalone PRIVATE -O2 -w)
     target_link_libraries(vcs_at3_standalone PRIVATE log)
     set_target_properties(vcs_at3_standalone PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(vcs_guest_core PRIVATE psprecomp_core vcs_at3_standalone ${CMAKE_DL_LIBS}
-                          android log aaudio vulkan EGL GLESv3)
-    set_target_properties(vcs_guest_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    # One guest core per regional executable: the host sources compiled for
+    # that region (PSPRECOMP_REGION_EU switches the address-keyed patches) and
+    # that executable's AOT corpus. The app packs one shared library per core
+    # and loads the one matching the user's disc.
+    function(vcs_add_android_guest_core target generated_dir region)
+        file(GLOB core_generated CONFIGURE_DEPENDS "${generated_dir}/*.cpp")
+        if(NOT core_generated)
+            message(FATAL_ERROR "No AOT corpus in ${generated_dir}")
+        endif()
+        set_source_files_properties(${core_generated} PROPERTIES COMPILE_OPTIONS
+            "-O${PSPRECOMP_GENERATED_OPT_LEVEL};-g0")
+        add_library(${target} STATIC
+            host/vcs_profile.cpp
+            host/vcs_native_fast_paths.cpp
+            host/framebuffer_capture.cpp
+            host/vcs_config.cpp
+            host/vcs_bootstrap_paths.cpp
+            host/vcs_camera_input.cpp
+            host/vcs_vehicle_input.cpp
+            host/vcs_fps_overlay.cpp
+            host/vcs_project2dfx.cpp
+            host/vcs_project2dfx_lights.cpp
+            host/vcs_draw_distance_patch.cpp
+            host/vcs_runtime_log.cpp
+            host/vcs_hdr_post_dx12_stub.cpp
+            host/ge_renderer.cpp
+            host/ge_gpu_backend_android.cpp
+            host/ge_gpu_backend_vulkan.cpp
+            host/ge_gpu_backend_gles.cpp
+            host/display_window_android.cpp
+            host/audio_output_android.cpp
+            host/vcs_media_decoder_android.cpp
+            ${core_generated}
+        )
+        target_include_directories(${target} PRIVATE
+            "${VCS_PROFILE_DIR}/host"
+            "${generated_dir}"
+            "${VCS_PROFILE_DIR}/third_party/ffmpeg/include"
+            "${VCS_PROFILE_DIR}/third_party/at3_standalone"
+        )
+        if(PSPRECOMP_GUEST_TITLE STREQUAL "lcs")
+            target_compile_definitions(${target} PRIVATE PSPRECOMP_TITLE_LCS=1)
+        endif()
+        if(region STREQUAL "eu")
+            target_compile_definitions(${target} PRIVATE PSPRECOMP_REGION_EU=1)
+        endif()
+        target_link_libraries(${target} PRIVATE psprecomp_core vcs_at3_standalone ${CMAKE_DL_LIBS}
+                              android log aaudio vulkan EGL GLESv3)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endfunction()
+
+    vcs_add_android_guest_core(vcs_guest_core "${VCS_GENERATED_DIR}" "us")
+    # European executable (VCS ULES00502 / LCS ULES00151), when its corpus is
+    # present and the build asks for it.
+    option(PSPRECOMP_ANDROID_EU_CORE "Also build the European-executable guest core" ON)
+    set(VCS_GENERATED_EU_DIR "${VCS_PROFILE_DIR}/../${PSPRECOMP_GUEST_TITLE}_eu/generated")
+    if(PSPRECOMP_ANDROID_EU_CORE AND EXISTS "${VCS_GENERATED_EU_DIR}/generated_registry.cpp")
+        vcs_add_android_guest_core(vcs_guest_core_eu "${VCS_GENERATED_EU_DIR}" "eu")
+    endif()
     return()
 endif()
 

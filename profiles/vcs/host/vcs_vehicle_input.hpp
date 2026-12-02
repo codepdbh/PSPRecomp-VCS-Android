@@ -61,6 +61,10 @@ void vcs_note_vehicle_control_read() noexcept;
 // the guest polls its pad and the host polls the keyboard on unrelated clocks,
 // and a flag that decayed between two frames would make the controls flicker
 // between the on-foot and the driving mapping.
+// Running count of vehicle-control reads; it only moves while the player
+// drives. The Android UI samples it to switch the touch buttons to their
+// vehicle actions.
+[[nodiscard]] std::uint64_t vcs_vehicle_control_reads() noexcept;
 [[nodiscard]] bool vcs_player_in_vehicle() noexcept;
 
 } // namespace vcs

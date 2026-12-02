@@ -10,6 +10,7 @@
 #include "vcs_project2dfx.hpp"
 #include "vcs_profile.hpp"
 #include "vcs_runtime_log.hpp"
+#include "vcs_vehicle_input.hpp"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -232,6 +233,26 @@ Java_com_psprecomp_vcs_MainActivity_nativeSetSurface(JNIEnv *env, jclass, jobjec
                                    static_cast<std::uint32_t>(ANativeWindow_getHeight(window)));
     vcs::display_window_set_surface(window);
     if (window != nullptr) ANativeWindow_release(window);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeVehicleReads(JNIEnv *, jclass) {
+    return static_cast<jlong>(vcs::vcs_vehicle_control_reads());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeSetSystemLanguage(JNIEnv *env, jclass, jstring language) {
+    vcs::set_host_system_language(java_string(env, language));
+}
+
+// Which regional executable this library was built for: "us" or "eu".
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeBuildRegion(JNIEnv *env, jclass) {
+#if defined(PSPRECOMP_REGION_EU)
+    return env->NewStringUTF("eu");
+#else
+    return env->NewStringUTF("us");
+#endif
 }
 
 extern "C" JNIEXPORT jstring JNICALL

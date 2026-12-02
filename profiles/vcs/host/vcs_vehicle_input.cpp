@@ -57,6 +57,10 @@ void vcs_note_vehicle_control_read() noexcept {
     g_vehicle_reads.fetch_add(1u, std::memory_order_relaxed);
 }
 
+std::uint64_t vcs_vehicle_control_reads() noexcept {
+    return g_vehicle_reads.load(std::memory_order_relaxed);
+}
+
 bool vcs_player_in_vehicle() noexcept {
     // Called from the input poll, so the poll itself is the clock: remember the
     // count and how many polls ago it last moved.

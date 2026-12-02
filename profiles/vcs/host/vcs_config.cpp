@@ -223,8 +223,33 @@ void load_proper_shaders_configuration(VcsConfiguration &config,
     }
 }
 
+int psp_language_id(const std::string &raw) {
+    const std::string v = lowercase_copy(trim_copy(raw));
+    if (v == "japanese" || v == "ja" || v == "japones") return 0;
+    if (v == "english" || v == "en" || v == "ingles") return 1;
+    if (v == "french" || v == "fr" || v == "frances") return 2;
+    if (v == "spanish" || v == "es" || v == "espanol" || v == "español") return 3;
+    if (v == "german" || v == "de" || v == "aleman") return 4;
+    if (v == "italian" || v == "it" || v == "italiano") return 5;
+    if (v == "dutch" || v == "nl") return 6;
+    if (v == "portuguese" || v == "pt" || v == "portugues") return 7;
+    if (v == "russian" || v == "ru") return 8;
+    return -1;
+}
+
 void apply_display_key(VcsConfiguration &config, const std::string &key,
                        const std::string &value, std::size_t line) {
+    if (key == "language") {
+        const std::string v = lowercase_copy(trim_copy(value));
+        if (v == "auto" || v == "system") {
+            config.display.language = -1;
+        } else {
+            const int id = psp_language_id(v);
+            if (id < 0) warning(config, line, "Display.Language expects Auto, English, Spanish, French, German, Italian...");
+            else config.display.language = id;
+        }
+        return;
+    }
     if (key == "enabled") {
         if (!parse_bool(value, config.display.enabled))
             warning(config, line, "Display.Enabled expects true/false");
@@ -673,6 +698,30 @@ PresentationRectangle calculate_presentation_rectangle(
     return {width, height};
 }
 
+
+namespace {
+std::mutex g_host_language_mutex;
+std::string g_host_language;
+} // namespace
+
+void set_host_system_language(const std::string &iso_code) {
+    std::lock_guard lock(g_host_language_mutex);
+    g_host_language = iso_code;
+}
+
+std::uint32_t resolved_psp_language(bool european_executable) {
+    const int configured = vcs_configuration().display.language;
+    if (configured >= 0) return static_cast<std::uint32_t>(configured);
+    if (!european_executable) return 1u;
+    std::string host;
+    {
+        std::lock_guard lock(g_host_language_mutex);
+        host = g_host_language;
+    }
+    // The European discs carry English, French, German, Italian and Spanish.
+    const int id = psp_language_id(host);
+    return id >= 1 && id <= 5 ? static_cast<std::uint32_t>(id) : 1u;
+}
 
 void set_host_display_size(std::uint32_t width, std::uint32_t height) noexcept {
     // Keep the largest seen: a surface can come back smaller mid-resize, and

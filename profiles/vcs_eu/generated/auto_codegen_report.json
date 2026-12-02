@@ -1,0 +1,13 @@
+{
+  "mode": "automatic_global_cfg",
+  "emission": "single_copy_basic_blocks",
+  "partitioning": "fixed_executable_address_span",
+  "discovered_function_seeds": 15989,
+  "unique_emitted_instructions": 775278,
+  "unique_registered_block_entries": 181873,
+  "translation_units": 234,
+  "rewritten_translation_units": 234,
+  "registry_rewritten": true,
+  "import_wrappers": 242,
+  "unit_span_bytes": 16384
+}

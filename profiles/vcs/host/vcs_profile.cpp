@@ -498,10 +498,19 @@ constexpr std::uint64_t kDeferredIoWatchdogDispatches = 16'000'000u;
 std::uint64_t deferred_io_cross_thread_releases{};
 std::uint64_t deferred_io_watchdog_releases{};
 
+// VCS world-stream submission/commit points: ULUS10160 addresses, and their
+// ULES00502 twins (tools/map_region_addresses.py, all 0x338 further on).
+constexpr std::uint32_t kWsSingleHandoff = kRegionEu ? 0x089561B4u : 0x08955E7Cu;
+constexpr std::uint32_t kWsSingleCommit = kRegionEu ? 0x089561DCu : 0x08955EA4u;
+constexpr std::uint32_t kWsBatchHandoff = kRegionEu ? 0x08956590u : 0x08956258u;
+constexpr std::uint32_t kWsBatchCommit = kRegionEu ? 0x089565B8u : 0x08956280u;
+constexpr std::uint32_t kWsSingleCallback = kRegionEu ? 0x08953CC8u : 0x08953990u;
+constexpr std::uint32_t kWsBatchCallback = kRegionEu ? 0x08953D04u : 0x089539CCu;
+
 std::uint32_t io_handoff_release_pc(std::uint32_t handoff_pc) {
     switch (handoff_pc) {
-    case 0x08955E7Cu: return 0x08955EA4u; // single world-stream submission
-    case 0x08956258u: return 0x08956280u; // batched world-stream submission
+    case kWsSingleHandoff: return kWsSingleCommit; // single world-stream submission
+    case kWsBatchHandoff: return kWsBatchCommit; // batched world-stream submission
     default: return handoff_pc;
     }
 }
@@ -510,7 +519,7 @@ std::uint32_t io_handoff_release_pc(std::uint32_t handoff_pc) {
 // active request (manager+0x274), cleared WorldStreamEventFlag and published
 // submission bit 0x4: the single and batched world-stream commit boundaries.
 bool is_world_stream_commit_pc(std::uint32_t pc) {
-    return pc == 0x08955EA4u || pc == 0x08956280u;
+    return pc == kWsSingleCommit || pc == kWsBatchCommit;
 }
 
 constexpr std::uint32_t kWorldStreamManager = 0x08E91200u;
@@ -531,8 +540,8 @@ std::uint32_t uncommitted_world_stream_release_pc(psprecomp::Runtime &runtime,
     if (runtime.memory().load32(kWorldStreamManager + kWorldStreamActiveOffset) == request)
         return 0u; // already committed; ordinary per-read handoff is sufficient
     switch (runtime.memory().load32(request + 48u)) {
-    case 0x08953990u: return 0x08955EA4u;
-    case 0x089539CCu: return 0x08956280u;
+    case kWsSingleCallback: return kWsSingleCommit;
+    case kWsBatchCallback: return kWsBatchCommit;
     default: return 0u;
     }
 }
@@ -1032,8 +1041,12 @@ constexpr std::int32_t kGuestFrameCounterGpOffset = -8852;
 // LCS has the same wait loop ("while fewer than 2 vblanks since the last
 // frame, wait for one more"), found by searching for its sltiu ..,2 and
 // backwards branch; it reads the frame counter through $s3 instead of $gp.
-constexpr std::uint32_t kLcsFrameLimiterBranch = 0x08AB338Cu;
-constexpr std::uint32_t kLcsFrameLimiterContinue = 0x08AB3394u;
+// ULUS10041; the ULES00151 twins sit 0xB0 further on.
+constexpr std::uint32_t kLcsFrameLimiterBranch = kRegionEu ? 0x08AB343Cu : 0x08AB338Cu;
+constexpr std::uint32_t kLcsFrameLimiterContinue = kRegionEu ? 0x08AB3444u : 0x08AB3394u;
+constexpr std::uint32_t lcs_frame_limiter_branch() noexcept { return kLcsFrameLimiterBranch; }
+// Defined beside install_profile.
+std::uint32_t psp_language_for_disc(psprecomp::Runtime &rt);
 constexpr std::uint32_t kLcsFrameCounterS3Offset = 10848u;
 
 std::uint32_t configured_game_frame_rate() noexcept {
@@ -6377,6 +6390,11 @@ void register_lcs_system_extras(psprecomp::Runtime &runtime) {
     const auto succeed = [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); };
     runtime.register_hle("sceUtility", 0x1579A159u, succeed);   // sceUtilityLoadNetModule
     runtime.register_hle("sceUtility", 0x64D50C56u, succeed);   // sceUtilityUnloadNetModule
+    // The codecs are HLE here, so loading the AV module only has to succeed.
+    // VCS USA never gets this far (vcs_load_codec_modules replaces the guest
+    // routine at its address); the European executable runs that routine.
+    runtime.register_hle("sceUtility", 0xC629AF26u, succeed);   // sceUtilityLoadAvModule
+    runtime.register_hle("sceUtility", 0xF7D8D092u, succeed);   // sceUtilityUnloadAvModule
 
     // sceKernelExitGame, sceKernelSelfStopUnloadModule
     runtime.register_hle("LoadExecForUser", 0x05572A5Fu,
@@ -6453,12 +6471,12 @@ void register_lcs_system_extras(psprecomp::Runtime &runtime) {
             rt.memory().store8(buffer + static_cast<std::uint32_t>(count - 1u), 0u);
             ctx.set_gpr(2, 0u);
         });
-    // sceUtilityGetSystemParamInt(id, int*): English, cross confirms, 24 h clock.
+    // sceUtilityGetSystemParamInt(id, int*): configured language, cross confirms, 24 h clock.
     runtime.register_hle("sceUtility", 0xA5DA2406u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             std::uint32_t value = 0u;
             switch (ctx.gpr[4]) {
-            case 8u: value = 1u; break;   // language: English
+            case 8u: value = psp_language_for_disc(rt); break;   // language
             case 9u: value = 1u; break;   // confirm button: cross
             default: value = 0u; break;   // channels, formats, time zone, power save
             }
@@ -6506,15 +6524,39 @@ void register_lcs_system_extras(psprecomp::Runtime &runtime) {
 }
 } // namespace
 
+namespace {
+// The language the game is told, restricted to one whose text file is on the
+// disc: the game opens <LANGUAGE>.GXT by that id, and not every European
+// edition carries all five (VCS ULES00502 has no SPANISH.GXT, LCS ULES00151
+// does). Anything missing falls back to English.
+std::uint32_t psp_language_for_disc(psprecomp::Runtime &rt) {
+    static const std::uint32_t resolved = [&rt] {
+        const std::uint32_t wanted = resolved_psp_language(kRegionEu);
+        static constexpr const char *kNames[] = {
+            "JAPANESE", "ENGLISH", "FRENCH", "SPANISH", "GERMAN", "ITALIAN"};
+        if (wanted == 1u || wanted >= std::size(kNames)) return 1u;
+        const std::filesystem::path usrdir = rt.game_root() / "PSP_GAME" / "USRDIR";
+        const std::string file = std::string(kNames[wanted]) + ".GXT";
+        std::error_code ignored;
+        const bool present = std::filesystem::exists(usrdir / "TEXT" / file, ignored) ||
+                             std::filesystem::exists(usrdir / "RUNDATA" / file, ignored);
+        std::cerr << "[language] wanted " << file << (present ? "" : " (not on this disc; English)")
+                  << '\n';
+        return present ? wanted : 1u;
+    }();
+    return resolved;
+}
+} // namespace
+
 void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     // Native leaves and the frame-limiter patch sit at VCS addresses.
-    if (!kTitleLcs) install_native_fast_paths(runtime);
+    if (kVcsUsaCode) install_native_fast_paths(runtime);
     if (configured_game_frame_rate() > 30u) {
         if (kTitleLcs)
-            runtime.register_function(kLcsFrameLimiterBranch,
+            runtime.register_function(lcs_frame_limiter_branch(),
                                       &lcs_unlocked_frame_limiter_patch,
                                       "lcs_unlocked_frame_limiter");
-        else
+        else if (kVcsUsaCode)
             runtime.register_function(kGuestFrameLimiterBranch,
                                       &unlocked_frame_limiter_patch,
                                       "vcs_unlocked_frame_limiter");
@@ -6626,7 +6668,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.register_function(0x00000000u, &vcs_module_thread_return, "psp_thread_return");
     runtime.register_function(0x00000004u, &vcs_interrupt_return, "psp_interrupt_return");
     // Host replacements of VCS guest functions, by their VCS addresses.
-    if (!kTitleLcs) {
+    if (kVcsUsaCode) {
         runtime.register_function(0x08B562D8u, &vcs_sprintf, "vcs_sprintf");
         runtime.register_function(0x088B4FA8u, &vcs_path_hash, "vcs_path_hash");
         runtime.register_function(0x08B1B36Cu, &vcs_load_codec_modules, "vcs_load_codec_modules");
@@ -9185,7 +9227,10 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             set_success(ctx);
         });
 
-    runtime.register_hle("sceAtrac3plus", 0x2DD3E298u,
+    // sceAtracGetBufferInfoForResetting. The older SDK exports the same call
+    // misspelt, sceAtracGetBufferInfoForReseting (0xCA3CA3D2), which the
+    // European executables import; both NIDs share the implementation.
+    const auto atrac_buffer_info_for_resetting =
         [get_atrac](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             auto *state = get_atrac(ctx.gpr[4]);
             if (!state) { ctx.set_gpr(2, kAtracErrorBadId); return; }
@@ -9203,7 +9248,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             rt.memory().store32(info + 12u, file_pos);
             rt.memory().zero(info + 16u, 16u);
             set_success(ctx);
-        });
+        };
+    runtime.register_hle("sceAtrac3plus", 0x2DD3E298u, atrac_buffer_info_for_resetting);
+    runtime.register_hle("sceAtrac3plus", 0xCA3CA3D2u, atrac_buffer_info_for_resetting);
 
     runtime.register_hle("sceAtrac3plus", 0x644E5607u,
         [get_atrac](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
@@ -10748,7 +10795,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 std::uint32_t stream_request = 0u;
                 std::uint32_t release_pc_hint = 0u;
                 // VCS's UMD streaming thread and its request layout.
-                if (!kTitleLcs && thread_table.current_uid == 5 &&
+                if (kVcsUsaCode && thread_table.current_uid == 5 &&
                     rt.memory().contains(ctx.gpr[22] + 6916u, 4u)) {
                     stream_request = rt.memory().load32(ctx.gpr[22] + 6916u);
                     release_pc_hint = uncommitted_world_stream_release_pc(rt, stream_request);
@@ -11606,8 +11653,8 @@ bool run_profile_self_tests(std::string &error) {
             constexpr std::int32_t fd = 42;
             constexpr std::uint32_t destination = 0x08824000u;
             constexpr std::uint32_t byte_count = 16u;
-            constexpr std::uint32_t submitter_pc = 0x08955E7Cu;
-            constexpr std::uint32_t submission_commit_pc = 0x08955EA4u;
+            constexpr std::uint32_t submitter_pc = kWsSingleHandoff;
+            constexpr std::uint32_t submission_commit_pc = kWsSingleCommit;
             constexpr std::uint32_t submitter_next_pc = 0x08955E90u;
             constexpr std::uint32_t worker_return_pc = 0x08826000u;
             constexpr std::uint32_t active_slot = 0x08827000u;
@@ -11660,7 +11707,7 @@ bool run_profile_self_tests(std::string &error) {
                         deferred_io_resumes.at(worker_uid).handoff_pc == submitter_pc &&
                         deferred_io_resumes.at(worker_uid).release_pc == submission_commit_pc,
                     "virtual UMD read armed the barrier for the wrong atomic submission boundary");
-            require(io_handoff_release_pc(0x08956258u) == 0x08956280u,
+            require(io_handoff_release_pc(kWsBatchHandoff) == kWsBatchCommit,
                     "batched world-stream submission did not map to its atomic commit boundary");
             require(io_handoff_release_pc(0x08801234u) == 0x08801234u,
                     "non-VCS I/O handoff unexpectedly changed its release PC");
@@ -11733,7 +11780,7 @@ bool run_profile_self_tests(std::string &error) {
             constexpr std::uint32_t destination = 0x0882A000u;
             constexpr std::uint32_t byte_count = 272u;
             constexpr std::uint32_t allocator_unlock_pc = 0x08939C4Cu;
-            constexpr std::uint32_t batch_commit_pc = 0x08956280u;
+            constexpr std::uint32_t batch_commit_pc = kWsBatchCommit;
             constexpr std::uint32_t worker_return_pc = 0x0893A48Cu;
             constexpr std::uint32_t umd_manager = 0x08E8F000u;
             constexpr std::uint32_t request_pointer = 0x08E90C68u;
@@ -11764,16 +11811,16 @@ bool run_profile_self_tests(std::string &error) {
             io_runtime.memory().store32(request_pointer + 20u, 997376u);
             io_runtime.memory().store32(request_pointer + 24u, byte_count);
             io_runtime.memory().store32(request_pointer + 28u, 0u);
-            io_runtime.memory().store32(request_pointer + 48u, 0x089539CCu);
+            io_runtime.memory().store32(request_pointer + 48u, kWsBatchCallback);
             io_runtime.memory().store32(active_slot, 0u);
             io_runtime.memory().store32(event_pattern_slot, 0x1u);
 
             require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == batch_commit_pc,
                     "tiny batched request did not select the final world-stream commit");
-            io_runtime.memory().store32(request_pointer + 48u, 0x08953990u);
-            require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == 0x08955EA4u,
+            io_runtime.memory().store32(request_pointer + 48u, kWsSingleCallback);
+            require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == kWsSingleCommit,
                     "tiny single request did not select the final world-stream commit");
-            io_runtime.memory().store32(request_pointer + 48u, 0x089539CCu);
+            io_runtime.memory().store32(request_pointer + 48u, kWsBatchCallback);
             io_runtime.memory().store32(active_slot, request_pointer);
             require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == 0u,
                     "already-published world-stream request was treated as uncommitted");
@@ -11800,7 +11847,7 @@ bool run_profile_self_tests(std::string &error) {
             // following event clear.
             vcs_post_dispatch_hook(io_runtime, read_context, allocator_unlock_pc, submitter_uid);
             io_runtime.memory().store32(active_slot, request_pointer);
-            vcs_post_dispatch_hook(io_runtime, read_context, 0x08956258u, submitter_uid);
+            vcs_post_dispatch_hook(io_runtime, read_context, kWsBatchHandoff, submitter_uid);
             require(deferred_io_resumes.contains(worker_uid) &&
                         thread_table.threads.at(worker_uid).state == ThreadState::IoDeferred,
                     "tiny UMD worker resumed before the batched event transaction committed");
@@ -11844,8 +11891,8 @@ bool run_profile_self_tests(std::string &error) {
             constexpr std::uint32_t destination = 0x0882C000u;
             constexpr std::uint32_t byte_count = 272u;
             constexpr std::uint32_t allocator_unlock_pc = 0x08939C4Cu;
-            constexpr std::uint32_t batch_submit_pc = 0x08956258u;
-            constexpr std::uint32_t batch_commit_pc = 0x08956280u;
+            constexpr std::uint32_t batch_submit_pc = kWsBatchHandoff;
+            constexpr std::uint32_t batch_commit_pc = kWsBatchCommit;
             constexpr std::uint32_t worker_return_pc = 0x0893A48Cu;
             constexpr std::uint32_t other_pc = 0x08AAB000u;
             constexpr std::uint32_t umd_manager = 0x08E8F000u;
@@ -11884,7 +11931,7 @@ bool run_profile_self_tests(std::string &error) {
             io_runtime.memory().store32(request_pointer + 20u, 997376u);
             io_runtime.memory().store32(request_pointer + 24u, byte_count);
             io_runtime.memory().store32(request_pointer + 28u, 0u);
-            io_runtime.memory().store32(request_pointer + 48u, 0x089539CCu);
+            io_runtime.memory().store32(request_pointer + 48u, kWsBatchCallback);
             io_runtime.memory().store32(active_slot, 0u);
 
             psprecomp::AllegrexContext read_context{};
@@ -11977,7 +12024,7 @@ bool run_profile_self_tests(std::string &error) {
             file_table.virtual_disc_handles.emplace(fd, VirtualDiscHandle{0u, byte_count, 0u});
             io_runtime.memory().store32(umd_manager + 6916u, request_pointer);
             io_runtime.memory().store32(request_pointer + 24u, byte_count);
-            io_runtime.memory().store32(request_pointer + 48u, 0x08953990u);
+            io_runtime.memory().store32(request_pointer + 48u, kWsSingleCallback);
             io_runtime.memory().store32(active_slot, 0u);
 
             psprecomp::AllegrexContext read_context{};
@@ -11990,7 +12037,7 @@ bool run_profile_self_tests(std::string &error) {
 
             require(!io_runtime.stopped() && thread_table.current_uid == submitter_uid &&
                         deferred_io_resumes.contains(worker_uid) &&
-                        deferred_io_resumes.at(worker_uid).release_pc == 0x08955EA4u,
+                        deferred_io_resumes.at(worker_uid).release_pc == kWsSingleCommit,
                     "watchdog test did not arm the single world-stream commit barrier");
 
             // threadmain never reaches the commit boundary.

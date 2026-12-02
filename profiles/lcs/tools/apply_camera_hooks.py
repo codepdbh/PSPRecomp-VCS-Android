@@ -13,12 +13,33 @@ to one:
     0x0898BB4C stick X         0x08A96C60
     0x0898BB8C stick Y         0x08A96CA4
 
-Idempotent: run it after regenerating profiles/lcs/generated.
+Idempotent: run it after regenerating profiles/lcs/generated. With
+`--region eu` it patches profiles/lcs_eu/generated (ULES00151) instead, at the
+European twins of the same addresses (tools/map_region_addresses.py: the whole
+camera block sits 0xB0 further on).
 """
+import sys
 from pathlib import Path
 
-GENERATED = Path(__file__).resolve().parent.parent / 'generated'
+REGION = 'eu' if '--region' in sys.argv and sys.argv[sys.argv.index('--region') + 1] == 'eu' else 'us'
+GENERATED = Path(__file__).resolve().parent.parent.parent / ('lcs_eu' if REGION == 'eu' else 'lcs') / 'generated'
+# ULUS10041 -> ULES00151, from tools/map_region_addresses.py (unique matches).
+EU_ADDRESSES = {
+    '08A98C8C': '08A98D3C', '08A98CB4': '08A98D64', '08A98D08': '08A98DB8',
+    '08A98D28': '08A98DD8', '08A98D30': '08A98DE0', '08A98D8C': '08A98E3C',
+    '08A98DB4': '08A98E64', '08A98DC0': '08A98E70', '08A98DE0': '08A98E90',
+    '08A98DE8': '08A98E98', '08A98AA8': '08A98B58', '08A98AB0': '08A98B60',
+    '08A98ADC': '08A98B8C', '08A98AEC': '08A98B9C', '08A98BA4': '08A98C54',
+    '08A98C0C': '08A98CBC', '08A98040': '08A980F0',
+}
+
+
+def L(label):
+    """A corpus label (L_<address>) in the region being patched."""
+    address = label[2:]
+    return 'L_' + (EU_ADDRESSES[address] if REGION == 'eu' else address)
 MARK = '// lcs-camera-hook'
+VEHICLE_MARK = '// lcs-vehicle-hook'
 HOOK = 'vcs::vcs_camera_hook_enabled()'
 
 
@@ -27,16 +48,38 @@ def axis(name):
 
 
 def after_label(text, label, code):
-    anchor = '%s:\n' % label
-    assert text.count(anchor) == 1, label
+    anchor = '%s:\n' % L(label)
+    assert text.count(anchor) == 1, L(label)
     return text.replace(anchor, anchor + code, 1)
 
 
 def before_in_block(text, label, needle, code):
     """Insert before the first `needle` that follows `label`."""
-    start = text.index('%s:\n' % label)
+    start = text.index('%s:\n' % L(label))
     at = text.index(needle, start)
     return text[:at] + code + text[at:]
+
+
+def patch_vehicle(text):
+    """The accelerator getter (LCS 0x08A9802C, the twin of VCS 0x0898D2D8:
+    controls-disabled test, then the pad's CROSS). Reading it is what tells
+    the host the player is driving (contextual touch buttons), and the host
+    key is ORed in so a keyboard W drives."""
+    label = L('L_08A98040')
+    stock = (label + ':\n'
+             '    ctx.gpr[2] = (static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>'
+             '(aot_mem.aot_load16(ctx.gpr[4] + static_cast<std::uint32_t>(42))))));\n')
+    assert text.count(stock) == 1, 'vehicle accelerator read'
+    return text.replace(stock,
+        label + ':\n'
+        '    %s vehicle accelerator.\n'
+        '    {\n'
+        '        vcs::vcs_note_vehicle_control_read();\n'
+        '        std::int16_t accelerate = static_cast<std::int16_t>(\n'
+        '            aot_mem.aot_load16(ctx.gpr[4] + vcs::vcs_accelerate_pad_offset()));\n'
+        '        if (accelerate == 0 && vcs::vcs_host_accelerate()) accelerate = 127;\n'
+        '        ctx.gpr[2] = (static_cast<std::uint32_t>(static_cast<std::int32_t>(accelerate)));\n'
+        '    }\n' % VEHICLE_MARK, 1)
 
 
 def patch(text):
@@ -58,20 +101,25 @@ def patch(text):
             '    %s camera %s: satisfy the D-pad ramp.\n    if (%s) ctx.gpr[5] = (7u);\n' % (MARK, name, HOOK))
         # The player-state test that diverts past the stick read entirely.
         text = after_label(text, skip_from,
-            '    %s camera %s: never skip the stick read.\n    if (%s) goto %s;\n' % (MARK, name, HOOK, skip_to))
+            '    %s camera %s: never skip the stick read.\n    if (%s) goto %s;\n' % (MARK, name, HOOK, L(skip_to)))
         # The stick read itself, replaced by the host's second stick.
         text = after_label(text, read_label,
             '    %s camera %s from the touch/mouse/pad second stick.\n'
             '    if (%s) {\n        ctx.gpr[2] = %s;\n        goto %s;\n    }\n'
-            % (MARK, name, HOOK, axis(name), resume))
+            % (MARK, name, HOOK, axis(name), L(resume)))
     return text
 
 
 def main():
     for path in sorted(GENERATED.glob('generated_unit_*.cpp')):
         text = path.read_text(encoding='utf-8')
-        if 'L_08A98C8C:\n' not in text:
+        if L('L_08A98C8C') + ':\n' not in text:
             continue
+        if VEHICLE_MARK not in text:
+            text = patch_vehicle(text).replace('#include "generated_units.hpp"\n',
+                '#include "generated_units.hpp"\n#include "vcs_vehicle_input.hpp"\n', 1)
+            path.write_text(text, encoding='utf-8')
+            print(path.name, 'vehicle hook added')
         if MARK in text:
             print(path.name, 'already patched')
             return
@@ -80,7 +128,7 @@ def main():
         path.write_text(patch(text), encoding='utf-8')
         print(path.name, 'patched')
         return
-    raise SystemExit('camera function not found in the LCS corpus')
+    raise SystemExit('camera function not found in the LCS %s corpus' % REGION)
 
 
 if __name__ == '__main__':

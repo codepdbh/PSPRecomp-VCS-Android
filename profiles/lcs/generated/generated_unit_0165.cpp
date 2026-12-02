@@ -1,5 +1,6 @@
 #include "psprecomp/runtime.hpp"
 #include "generated_units.hpp"
+#include "vcs_vehicle_input.hpp"
 #include "vcs_camera_input.hpp"
 #include <bit>
 #include <cmath>
@@ -1216,7 +1217,14 @@ L_08A98038:
       goto L_08A98040;
     }
 L_08A98040:
-    ctx.gpr[2] = (static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(aot_mem.aot_load16(ctx.gpr[4] + static_cast<std::uint32_t>(42))))));
+    // lcs-vehicle-hook vehicle accelerator.
+    {
+        vcs::vcs_note_vehicle_control_read();
+        std::int16_t accelerate = static_cast<std::int16_t>(
+            aot_mem.aot_load16(ctx.gpr[4] + vcs::vcs_accelerate_pad_offset()));
+        if (accelerate == 0 && vcs::vcs_host_accelerate()) accelerate = 127;
+        ctx.gpr[2] = (static_cast<std::uint32_t>(static_cast<std::int32_t>(accelerate)));
+    }
     goto L_08A98044;
 L_08A98044:
     jump_target = ctx.gpr[31];
